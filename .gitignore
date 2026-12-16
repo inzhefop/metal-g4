@@ -1,0 +1,10 @@
+build/
+/models/
+/cache/
+*.g4m
+*.g4m.part
+*.npy
+*.bin
+__pycache__/
+defaults.conf
+.DS_Store
