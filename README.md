@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" width="128" height="128" alt="metal-g4 icon">
+</p>
+
 # metal-g4 — single-user inference engine for Gemma 4 31B on Apple M5
 
 **metal-g4** is a from-scratch inference engine made for one thing: **one person having long chats
