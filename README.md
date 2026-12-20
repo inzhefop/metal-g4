@@ -2,132 +2,161 @@
   <img src="assets/icon.png" width="128" height="128" alt="metal-g4 icon">
 </p>
 
-# metal-g4 — single-user inference engine for Gemma 4 31B on Apple M5
+<h1 align="center">metal-g4</h1>
 
-**metal-g4** is a from-scratch inference engine made for one thing: **one person having long chats
-with Gemma 4 31B dense** (or one of its finetunes) on their own Mac, in the terminal, in the browser
-or through any OpenAI-compatible frontend. It handles text and, optionally, image input. Long-form chat such as roleplay is a good fit. It should run on every Apple M5 chip (M5, M5 Pro,
-M5 Max, M5 Ultra) with enough memory, and is tuned for and tested on an **M5 Max with the 40-core GPU
-and 48 GB** of unified memory. It is written in C++20 with
-Objective-C++ Metal host code and hand-written Metal kernels. It has no runtime dependencies beyond
-macOS frameworks and libcurl.
+<p align="center">
+  <b>A local roleplay engine for Gemma 4 31B on Apple M5.</b><br>
+  Long stories, instant swipes, modern samplers, fully private.
+</p>
 
-It is not a general-purpose server. Every design decision follows from that single use case:
+<p align="center">
+  <img alt="Apple M5" src="https://img.shields.io/badge/Apple-M5-ff8c1a?style=flat-square&logo=apple&logoColor=white">
+  <img alt="Metal 4" src="https://img.shields.io/badge/Metal-4-ff8c1a?style=flat-square">
+  <img alt="Gemma 4 31B" src="https://img.shields.io/badge/model-Gemma%204%2031B-1a1a1a?style=flat-square">
+  <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-1a1a1a?style=flat-square">
+  <img alt="OpenAI-compatible API" src="https://img.shields.io/badge/API-OpenAI--compatible-1a1a1a?style=flat-square">
+</p>
 
-- **One user, one chat at a time.** There is no batching and no multi-tenant scheduling; the whole
-  GPU goes to a single stream, which is what makes ~25 tok/s possible from a 31B model.
-- **Chats are long and change at the end.** Regenerates, edits of the last message and new
-  turns are what a chat frontend sends all day. A prompt cache in memory and on SSD (with a
-  sliding-window checkpoint and context shifting) turns each of them into milliseconds of work
-  instead of reprocessing the whole chat.
-- **Modern samplers built in.** Min-p, DRY and XTC run on the server.
-- **Activation-aware quantization.** Calibration statistics from your own sample text decide where
-  the 4-bit rounding error goes.
+<p align="center">
+  <a href="#-why-roleplay">Why roleplay</a> ·
+  <a href="#-quick-start">Quick start</a> ·
+  <a href="#-connect-your-frontend">Connect your frontend</a> ·
+  <a href="#-requirements">Requirements</a> ·
+  <a href="ADVANCED.md">Advanced guide</a>
+</p>
+
+---
+
+**metal-g4** is a from-scratch inference engine built for **roleplay and long-form collaborative
+fiction**: one person, one story at a time, with **Gemma 4 31B dense** or any of its finetunes
+running entirely on your own Mac. Point your RP frontend at it, and the engine treats the session
+like a story you keep coming back to, not like a stream of unrelated API calls.
+
+It is not a general-purpose server, and doesn't try to be. There is no batching, no multi-user
+scheduling and no tool calling. The whole GPU serves the one story you are writing, so every design
+decision is about the things an RP session does all evening:
 
 ```
-$ ./build/metal-g4 serve -m gemma-4-31B-it-q4k --min-p 0.05
+$ ./start.sh serve -m gemma-4-31B-it-q4k --min-p 0.05 --dry 0.8
 serving gemma-4-31B-it-q4k on http://127.0.0.1:8080/v1 (OpenAI-compatible; context 32768 tokens)
 [chat] prompt 2980 tok (6 cached, 2974 computed in 4.66s, 638 tok/s) | gen 69 tok 25.25 tok/s | stop | ctx 3049/32768
-[chat] prompt 2980 tok (2979 cached, 1 computed in 0.04s, 25 tok/s) | gen 70 tok 25.35 tok/s | stop | ctx 3050/32768   ← regenerate
-[chat] prompt 3067 tok (2976 cached, 91 computed in 0.22s, 414 tok/s) | gen 78 tok 24.90 tok/s | stop | ctx 3145/32768   ← next message
+[chat] prompt 2980 tok (2979 cached, 1 computed in 0.04s, 25 tok/s) | gen 70 tok 25.35 tok/s | stop | ctx 3050/32768   ← swipe
+[chat] prompt 3067 tok (2976 cached, 91 computed in 0.22s, 414 tok/s) | gen 78 tok 24.90 tok/s | stop | ctx 3145/32768   ← your next message
 ```
 
-**→ [ADVANCED.md](ADVANCED.md)** has everything else: all commands and options, the HTTP API,
-samplers, the prompt cache, images, quantization recipes, memory, performance, internals and
-development.
+## 🎭 Why roleplay
 
-## Features
+Roleplay is the hardest everyday workload for a local model. The prompt is huge: character card,
+lorebook entries, a long chat history. And it changes only at the very end: you swipe, edit your
+last message, hit continue, or write the next turn. metal-g4 is built around exactly that pattern.
 
-- **Fast single-stream decoding:** ~25 tok/s at short context, ~21 at 30K, close to the
-  memory-bandwidth limit. Prefill runs at 415–730 tok/s on the M5's tensor units.
-- **Prompt cache** in memory and on SSD: regenerates take ~0.04 s, new messages well under a
-  second, saved chats survive restarts, and context shifting keeps long chats fast.
-- **OpenAI-compatible server** with streaming, cancel on disconnect, Gemma 4's exact chat template,
-  thinking as `reasoning_content`, and min-p, DRY and XTC sampling. Optional live terminal
-  dashboard (`--dashboard`).
-- **High-quality 4-bit quantization:** calibration, a `q4k` format and per-tensor bit allocation
-  cut quantization loss by 64% for 3% more size.
-- **Image input** (optional, `--vision`): ~0.13 s per image on the GPU, ~0.7 GB extra.
-- **Predictable memory:** everything is allocated at startup. Nothing is allocated while generating.
-- **Self-contained:** models, downloads and caches stay inside this directory (git-ignored).
-
-## Requirements
-
-| | |
+| In your session | What metal-g4 does |
 |---|---|
-| Hardware | Any Apple **M5** chip (M5, M5 Pro, M5 Max, M5 Ultra). Tested on the **M5 Max, 40-core GPU, 48 GB** only; other chips are untested. A 4-bit model (~18 GB) needs at least 32 GB (tight, small `--ctx`); 48 GB or more is comfortable. Decode speed scales with memory bandwidth, prefill with GPU cores. |
-| OS | macOS 26 or newer (Metal 4). Developed on macOS 27.2. |
-| Toolchain | Xcode command line tools with the Metal compiler (`xcrun metal`), CMake ≥ 3.24 |
-| Disk | ~58 GB for a model's Hugging Face download (can be deleted after converting), 17–33 GB per converted model, plus the prompt cache (`--cache-size`, default 16 GB) |
-| Optional | Python 3 with `numpy` and `tokenizers` (reference checks) and `jinja2` (chat-template check) |
+| **Swipe / regenerate** | Reuses the whole prompt from cache: first token in **~0.04 s**, no matter how long the reply was |
+| **Next message** | Processes only your message plus the previous reply: **~0.2–1 s** |
+| **Continue** a cut-off reply | Picks up the open turn and processes only the few new tokens |
+| **Story outgrows the context** | **Context shifting**: when your frontend drops old messages, the cache drops the same block and moves the rest down, instead of reprocessing ~30K tokens (~70 s) |
+| **Summaries, lorebook or memory requests** | Mark them `side_request` and the story's cache is saved first, so the next swipe loads it back in a fraction of a second |
+| **Coming back tomorrow** | Stories are saved to SSD on exit and when idle; a 24K-token chat loads in **0.2 s** instead of ~40 s |
+| **Leaving it running** | The resource saver frees all GPU memory after 10 idle minutes and reloads in a few seconds on your next message |
+| **Repetitive prose** | **DRY** and **XTC** samplers built in, alongside min-p, top-k, top-p and repetition penalties |
+| **Showing a scene or character art** | Optional image input (`--vision`): a picture costs ~0.6 s, then stays cached like text |
 
-Turn **Low Power Mode off** (`pmset -g` should show `powermode` other than 1). It throttles the
-GPU about 3× (one token: 106 ms instead of 36–39 ms). The charger also has to keep up with full
-GPU load: 65 W does; with 20 W the battery drains and speed fluctuates.
+And underneath:
 
-## Build
+- ⚡ **~25 tok/s** generation at short context, ~21 at 30K, close to what the memory bandwidth
+  allows for a 31B model. Prompt processing runs at 415–730 tok/s on the M5's tensor units.
+- 🧠 **4-bit quantization that keeps the voice.** Calibrate on *your own* RP chats, and the
+  converter puts the rounding error where your kind of text doesn't notice it. Together with the
+  `q4k` format and a small bit budget for the most sensitive layers, this cut a finetune's
+  quantization loss by 64% for 3% more size.
+- 🎨 **Any Gemma 4 31B finetune.** Give the converter a Hugging Face repo id and it checks the
+  architecture, downloads and quantizes. RP finetunes work exactly like Google's checkpoint.
+- 🔒 **Private by construction.** Models, downloads and saved stories stay inside this folder. Nothing
+  leaves your machine.
+- 📟 **Live dashboard** (`--dashboard`): generation speed, cache hits, context fill and the story's
+  SSD saves, in an orange-on-black terminal view.
+- 🧱 **No memory surprises.** Everything is allocated at startup. A long session never grows.
 
-```sh
-cmake -S . -B build && cmake --build build -j 12
-```
-
-This builds `build/metal-g4` (the metal-g4 CLI), `build/metal-g4-tests` and `build/metal-g4.metallib`. The binary finds its
-data folders through the source directory recorded at build time, so after moving the repo, run the
-`cmake` step again.
-
-Or use **`./start.sh`**, which behaves like `./build/metal-g4` but builds first when needed. It checks for macOS 26+ on Apple Silicon, the Xcode command line tools,
-the Metal compiler and CMake ≥ 3.24, and explains how to install whatever is missing. Then it
-configures (again, if the repo was moved), builds incrementally (silent unless something fails, in
-which case it shows the end of the build log) and hands over to `metal-g4`:
-
-```sh
-./start.sh serve -m gemma-4-31B-it-q4k --min-p 0.05
-```
-
-Flags you always use can go in a local `defaults.conf`; see
-[Defaults file](ADVANCED.md#defaults-file).
-
-## Quick start
+## 🚀 Quick start
 
 ```sh
 # 1. Download and convert a model (writes models/gemma-4-31B-it-q4k.g4m)
-./build/metal-g4 convert google/gemma-4-31B-it --quant q4k
+./start.sh convert google/gemma-4-31B-it --quant q4k
 
-# 2. Chat in the terminal (empty line, Ctrl-D or Ctrl-C quits; the chat is saved to the prompt cache)
-./build/metal-g4 run -m gemma-4-31B-it-q4k -i
+# 2. Start the server for your frontend
+./start.sh serve -m gemma-4-31B-it-q4k --min-p 0.05 --dry 0.8
 
-# 3. Or serve it to any OpenAI-compatible client
-./build/metal-g4 serve -m gemma-4-31B-it-q4k --min-p 0.05
+# …or play directly in the terminal (empty line or Ctrl-D quits; the story is saved)
+./start.sh run -m gemma-4-31B-it-q4k -i
 ```
 
-`-m` takes either a path or the name of a file in `models/`, with or without `.g4m`. Gated repos
-need `HF_TOKEN` in the environment. A finished download leaves a manifest, so converting again
-(for example to another quantization) works offline and takes a few minutes.
-
-Any Gemma 4 31B checkpoint works the same way, including finetunes (`org/name`). For the best
-quality at this size, calibrate and allocate bits as described in
+`start.sh` checks your tools, builds on first use and then runs `metal-g4`. Any Gemma 4 31B
+finetune converts the same way: `./start.sh convert <org>/<repo> --quant q4k`. Gated repos need
+`HF_TOKEN`. For the best 4-bit quality, see the calibration recipe in
 [Choosing a quantization](ADVANCED.md#choosing-a-quantization).
 
-## Using it with a chat frontend
+Put the flags you always use in `defaults.conf` (created on first run, git-ignored), and
+`./start.sh serve` is all you type from then on:
 
-1. Start the server: `./build/metal-g4 serve -m <model> --min-p 0.05`. Add `--think` to enable the
-   thinking block by default, `--vision` to accept images (see [Images](ADVANCED.md#images)).
-2. Point any OpenAI-compatible chat client at `http://127.0.0.1:8080/v1`. The model list shows the
-   loaded model.
-3. Set the client's context size to the server's context or less (default 32768). A prompt that
-   does not fit is rejected with an error that names both numbers.
-4. Keep streaming on; disconnecting (the stop button) cancels generation immediately.
+```ini
+[serve]
+-m gemma-4-31B-it-q4k
+--min-p 0.05
+--dry 0.8
+--dashboard
+```
 
-Sampler parameters a client does not send (min-p, top-k, DRY, XTC, …) can be set on the server
-(`--min-p`, `--top-k`, `--rep-pen`, `--dry`, `--xtc`, …; see [Samplers](ADVANCED.md#samplers)).
-`metal-g4 help <command>` lists every option.
+## 🔌 Connect your frontend
 
-## Limitations
+metal-g4 speaks the OpenAI Chat Completions API, so any RP frontend with an OpenAI-compatible or
+custom endpoint works.
 
-- Single user by design: one conversation is processed at a time (others wait in line), there is
-  no batching and no authentication. Don't expose it to untrusted networks.
-- No audio or video input, no tool calling. Images are sent as base64 data, not web links.
-- Runs on any M5 chip, but tuned for and tested on the M5 Max 40c / 48 GB only. The speeds above need full power: Low Power Mode or
-  a charger that can't sustain the load makes decoding up to ~3× slower.
-- Context shifting is an approximation (see [Prompt cache](ADVANCED.md#prompt-cache)). `metal-g4 run -i` stops at
-  the context limit instead of shifting; only the server sees trimmed prompts.
+1. **Endpoint:** `http://127.0.0.1:8080/v1`. The model list shows the loaded model. No API key needed.
+2. **Context size:** set it to the server's `--ctx` or less (default 32768; `--ctx 65536` costs
+   ~0.7 GB more). A prompt that doesn't fit is rejected with both numbers in the error.
+3. **Streaming on.** The stop button cancels instantly, even while the prompt is still being
+   processed, and the part already done stays cached.
+4. **Samplers:** anything your frontend sends (`min_p`, `top_k`, DRY, XTC, …) is used for that
+   request; anything it doesn't send falls back to the server's flags. A good starting point for
+   creative writing is `--min-p 0.05 --dry 0.8`, plus `--xtc 0.5` if replies feel predictable.
+5. **Thinking** is off by default, which suits RP. `--think` turns it on; the thoughts arrive as
+   `reasoning_content`, separate from the reply.
+
+Messages are rendered byte for byte like the model's own Gemma 4 chat template, and a trailing assistant
+message is continued, not closed, so *Continue* and reply prefills behave as expected.
+
+## 🖥️ Requirements
+
+| | |
+|---|---|
+| **Mac** | Any Apple **M5** chip (M5, M5 Pro, M5 Max, M5 Ultra). Tuned for and tested on the **M5 Max, 40-core GPU, 48 GB**; other chips are untested. A 4-bit model (~18 GB) needs 32 GB at minimum (tight, small context); 48 GB or more is comfortable. |
+| **macOS** | 26 or newer (Metal 4) |
+| **Tools** | Xcode command line tools with the Metal compiler, CMake ≥ 3.24 (`start.sh` tells you what's missing) |
+| **Disk** | ~58 GB for the Hugging Face download (deletable after converting), ~18 GB per 4-bit model, plus saved stories (`--cache-size`, default 16 GB) |
+
+> [!TIP]
+> Turn **Low Power Mode off** and use a charger that can keep up (65 W does). Low Power Mode
+> throttles the GPU about 3×.
+
+Prefer building by hand? `cmake -S . -B build && cmake --build build -j 12`, then use
+`./build/metal-g4` wherever this README says `./start.sh`.
+
+## ⚠️ Limitations
+
+- **One story at a time.** Requests run one after another; there is no batching and no
+  authentication. Keep it on `127.0.0.1` or a network you trust.
+- **No tool calling, audio or video.** Images must be sent as base64 data, not web links.
+- **Context shifting is an approximation**, the same one llama.cpp and KoboldCpp make: the kept
+  messages still carry a faint memory of the dropped ones. Editing an early message or restarting
+  the server gives a fresh state. `run -i` stops at the context limit instead of shifting.
+- Speeds above need full power; other M5 chips will be slower or faster in proportion to their
+  memory bandwidth.
+
+---
+
+<p align="center">
+  <b><a href="ADVANCED.md">→ Advanced guide</a></b><br>
+  every command and option · HTTP API · samplers in depth · prompt cache · images ·
+  quantization recipes · memory · performance · internals · development
+</p>
