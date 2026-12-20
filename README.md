@@ -43,8 +43,8 @@ development.
 - **Prompt cache** in memory and on SSD: regenerates take ~0.04 s, new messages well under a
   second, saved chats survive restarts, and context shifting keeps long chats fast.
 - **OpenAI-compatible server** with streaming, cancel on disconnect, Gemma 4's exact chat template,
-  thinking as `reasoning_content`, and min-p, DRY and XTC sampling. Optional browser UI (`--web`)
-  and live dashboard (`--dashboard`).
+  thinking as `reasoning_content`, and min-p, DRY and XTC sampling. Optional live terminal
+  dashboard (`--dashboard`).
 - **High-quality 4-bit quantization:** calibration, a `q4k` format and per-tensor bit allocation
   cut quantization loss by 64% for 3% more size.
 - **Image input** (optional, `--vision`): ~0.13 s per image on the GPU, ~0.7 GB extra.
@@ -113,7 +113,7 @@ quality at this size, calibrate and allocate bits as described in
 1. Start the server: `./build/metal-g4 serve -m <model> --min-p 0.05`. Add `--think` to enable the
    thinking block by default, `--vision` to accept images (see [Images](ADVANCED.md#images)).
 2. Point any OpenAI-compatible chat client at `http://127.0.0.1:8080/v1`. The model list shows the
-   loaded model. Or start with `--web` and open `http://127.0.0.1:8080/` in a browser.
+   loaded model.
 3. Set the client's context size to the server's context or less (default 32768). A prompt that
    does not fit is rejected with an error that names both numbers.
 4. Keep streaming on; disconnecting (the stop button) cancels generation immediately.

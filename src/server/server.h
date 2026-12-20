@@ -5,7 +5,6 @@
 //   POST /v1/chat/completions   messages -> Gemma 4 chat template (server/chat_template.h)
 //   POST /v1/completions        raw prompt text (<bos> is added unless present)
 //   GET  /health
-//   GET  /                      with `web`: a minimal browser chat on the same API
 // The /v1 prefix is optional. Requests run one at a time (single sequence); a client that
 // disconnects (stop / regenerate) cancels its request, also during prompt processing.
 // Every request goes through PromptCache, so only the part of the prompt that changed is computed;
@@ -37,7 +36,6 @@ struct ServerOptions {
   double idle_save_s = 30;    // save the prompt cache to SSD after this long idle; <= 0: only at exit
   double unload_after_s = 600;  // resource saver: unload the model after this long idle; <= 0: never
   bool verbose = true;
-  bool web = false;           // GET / serves the browser chat (server/webui.h)
   bool dashboard = false;     // full-screen live view (server/dashboard.h) instead of log lines
   std::string sampler_desc;   // shown by the dashboard
 };

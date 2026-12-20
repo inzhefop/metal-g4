@@ -61,7 +61,7 @@ cmake -S . -B build && cmake --build build -j 12        # builds metal-g4, metal
 ./build/metal-g4 rm --cache [model] [--yes]             # delete only saved chats (cache/kv) of one / all models
 ./build/metal-g4 run   -m <model.g4m> -p "prompt" [--temp 0] [-n 256] [--ctx 32768] [--kv q8|f16] [-i] [--think]
       # prompt cache: [--cache-size 16G (0 = no disk cache)] [--cache-dir cache/kv] [--cache-min 1024] [--no-checkpoint]
-./build/metal-g4 serve -m <model.g4m> [--host 127.0.0.1] [--port 8080] [--think] [--idle-save 30] [--unload-after 10] [--vision] [--web]
+./build/metal-g4 serve -m <model.g4m> [--host 127.0.0.1] [--port 8080] [--think] [--idle-save 30] [--unload-after 10] [--vision]
       # [--temp --top-k --top-p --min-p --rep-pen]: sampler defaults for parameters a request omits
       # OpenAI-compatible API (+ the same --ctx/--kv/--cache-* flags); any client: URL http://127.0.0.1:8080/v1,
       # context size ≤ --ctx
@@ -311,11 +311,6 @@ q4k → q5 → q6, embed q6 → q8): +3% (0.53 GB) mostly upgrades `o` and late-
   request by URL hash (a chat resends all of them every time) and expands each 258880 token into
   the engine's run. 400 for images without `--vision`, undecodable images, web URLs, a literal
   `<|image|>` in text, audio / video parts.
-- `src/server/webui.*` — `serve --web`: one self-contained HTML page (raw string, no build step, no external
-  requests) at GET `/` that streams `/v1/chat/completions`; chat in localStorage, stop = fetch abort
-  (= client disconnect), continue = trailing assistant message; `/v1/models` `meta.vision` shows the image
-  button. Test headless: Chrome `--remote-debugging-port` driven by a node script (Node ≥ 22 has WebSocket),
-  `DOM.setFileInputFiles` for images.
 - `src/server/dashboard.*`, `stats.h` — `metal-g4 serve --dashboard`: the server updates `ServeStats`
   (queue, prefill progress via the prefill cancel callback, every token, finish, SSD saves);
   a render thread draws it 8×/s on the alternate screen (orange / black theme on a black background;

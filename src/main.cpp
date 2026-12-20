@@ -48,7 +48,7 @@ struct Args {
 };
 
 Args parse(int argc, char** argv, int start) {
-  static const char* boolean[] = {"--chat", "--no-qat", "--legacy-quant", "--yes", "--verbose", "--help", "-h", "--dashboard", "--web", "-i", "--quiet", "--raw", "--think", "--decode", "--all", "--no-checkpoint", "--via-disk", "--cache", "--no-vision"};
+  static const char* boolean[] = {"--chat", "--no-qat", "--legacy-quant", "--yes", "--verbose", "--help", "-h", "--dashboard", "-i", "--quiet", "--raw", "--think", "--decode", "--all", "--no-checkpoint", "--via-disk", "--cache", "--no-vision"};
   Args a;
   for (int i = start; i < argc; ++i) {
     std::string s = argv[i];
@@ -96,7 +96,6 @@ const CmdHelp kCmds[] = {
      "                             sampler defaults for parameters a request does not send\n"
      "  --quiet                    no per-request log line\n"
      "  --dashboard                full-screen live view (speed graph, gauges, requests, log); q quits\n"
-     "  --web                      browser chat at http://HOST:PORT/ (minimal; the chat is kept in the browser)\n"
      "  plus the engine options (metal-g4 help engine)\n\n"
      "Clients: OpenAI-compatible Chat Completions, endpoint http://127.0.0.1:8080/v1,\n"
      "context size <= --ctx. Ctrl-C finishes the running request and saves the chat."},
@@ -615,7 +614,6 @@ int cmd_serve(const Args& a) {
   o.model_name = model_label(a);
   o.sampler_desc = sampler_summary(o.sampler) + (o.thinking ? " · thinking on" : "");
   o.dashboard = a.flag("--dashboard");
-  o.web = a.flag("--web");
   if (!o.dashboard) {
   startup_summary(eng, cache, o.model_name);
   term::kv(stderr, "sampler", sampler_summary(o.sampler) + (o.thinking ? " · thinking on" : "") +
@@ -626,9 +624,6 @@ int cmd_serve(const Args& a) {
                                 : std::string("off") + term::dim(stderr, "  (--unload-after 0)"));
   term::kv(stderr, "serving", term::accent(stderr, strf("http://%s:%d/v1", o.host.c_str(), o.port)) +
                                   term::dim(stderr, "  OpenAI-compatible API"));
-  if (o.web)
-    term::kv(stderr, "web chat", term::accent(stderr, strf("http://%s:%d/", o.host == "0.0.0.0" ? "127.0.0.1" : o.host.c_str(), o.port)) +
-                                     term::dim(stderr, "  open in a browser"));
   fprintf(stderr, "\n  %s\n\n", term::dim(stderr, "Ctrl-C to stop · requests are logged below").c_str());
   }
   struct sigaction sa {};

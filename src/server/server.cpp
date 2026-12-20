@@ -16,7 +16,6 @@
 #include "server/dashboard.h"
 #include "server/http.h"
 #include "server/stats.h"
-#include "server/webui.h"
 #include "util/common.h"
 #include "util/json.h"
 #include "util/term.h"
@@ -198,8 +197,6 @@ class Server {
     if (path.rfind("/v1/", 0) == 0) path = path.substr(3);
     if (req.method == "GET" && (path == "/models")) return models(conn);
     if (req.method == "GET" && (path == "/health")) return (void)conn.respond_json(200, "{\"status\":\"ok\"}");
-    if (req.method == "GET" && o_.web && req.path == "/")
-      return (void)conn.respond(200, "text/html; charset=utf-8", web_ui_html());
     if (req.method == "GET" && (path == "/" || path == "/v1")) {
       conn.respond(200, "text/plain", "metal-g4 OpenAI-compatible server: POST /v1/chat/completions, /v1/completions\n");
       return;

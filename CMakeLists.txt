@@ -61,7 +61,6 @@ add_library(g4core STATIC
   src/server/http.cpp
   src/server/server.cpp
   src/server/dashboard.cpp
-  src/server/webui.cpp
 )
 target_include_directories(g4core PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_compile_options(g4core PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)

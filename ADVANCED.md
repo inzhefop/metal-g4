@@ -91,7 +91,6 @@ OpenAI-compatible HTTP server (see [HTTP API](#http-api)).
 | `--unload-after MIN` | 10 | resource saver: after MIN idle minutes, save the chat and free the model, KV cache and every other buffer. The server then uses about 10 MB of memory. The next request reloads the model (a few seconds) and resumes the chat from SSD. `0` never unloads. |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--rep-pen`, `--dry*`, `--xtc*` | as for `run` | used for parameters a request does not send |
 | `--quiet` | — | no per-request log line |
-| `--web` | — | browser chat at `http://127.0.0.1:8080/` on the same API: streaming, stop, regenerate, continue, edit / delete messages, system prompt and a few sampler settings, image attachments with `--vision`. Minimal by design; the chat is kept in the browser (localStorage), the prompt cache works as with any client. |
 | `--dashboard` | — | full-screen live view instead of log lines: the current request with progress bars (prompt processing, generation), generation speed over the last minutes as a graph, context / prompt-cache / SSD / GPU gauges, session totals, recent requests and the log. `q` or Ctrl-C quits (the chat is saved). Needs a terminal. |
 | plus the engine and cache options below | | |
 
