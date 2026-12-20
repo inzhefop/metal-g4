@@ -432,6 +432,13 @@ Speculative decoding (measured 2026-12-04, not implemented):
   verify step with 1 / 2 / 3 drafts. With today's verify cost (c(2..4) = 1.36 / 1.79 / 2.25) the best
   is 1 draft ≈ 1.2× (2 drafts 1.12×, 3+ slower); a verify that costs ~1.1× at T ≤ 4 would give ~1.9×
   at 3 drafts. So the multi-token matvec (see above), not the drafter, is what limits it.
+  Draft trees (2026-12-20, `mtp-eval --k 7`: rank of the actual token at each depth; a tree = the N
+  most frequent rank prefixes, fitted on half the prompts, scored on the other; the target samples
+  and continues while its token is a child): tokens per verify step with 4 / 8 / 15 nodes, greedy
+  2.43 / 2.79 / 3.11, RP sampling (temp 1, min-p 0.05, DRY 0.8) 2.32 / 2.62 / 2.90 (chains top out at
+  2.5 / 2.4). With `qmv_tc` verify costs (~2.0–2.13×) and a drafter pass per level at 0.03: best
+  ~1.33× greedy, ~1.27× sampled (15 nodes, depth 5–6). Best trees are mostly the top-1 chain plus
+  rank-1/2 side branches near the root.
 - Verification kernel (2026-12-20, `qmv_tc.metal`): weights unpacked once into the matrix unit's
   left operand (cooperative tensor, automatic layout, no threadgroup staging), activations bf16 in
   `tc_perm` order. Whole forward at 512 deep: 1.96× a decode step at T = 2, 2.13× at T = 16 (old:

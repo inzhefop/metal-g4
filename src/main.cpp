@@ -842,14 +842,15 @@ int cmd_mtp_eval(const Args& a) {
   const int V = c.vocab, H = c.hidden;
 
   // Verification cost c(T) = GPU time of a T-token forward relative to T = 1, 512 tokens deep.
-  std::vector<double> cost(K + 2, 0.0);
+  const int maxT = 16;  // verification chunk limit (Engine::forward_rows)
+  std::vector<double> cost(maxT + 1, 0.0);
   {
     std::vector<int> ids(512);
     for (int i = 0; i < 512; ++i) ids[i] = 1000 + (i * 7919) % 200000;
     ids[0] = c.bos_id;
     eng.forward(ids.data(), 512, false);
-    std::vector<int> t(K + 1, 1000);
-    for (int T = 1; T <= K + 1; ++T) {
+    std::vector<int> t(maxT, 1000);
+    for (int T = 1; T <= maxT; ++T) {
       double best = 1e9;
       for (int r = 0; r < 6; ++r) {
         eng.forward(t.data(), T, true);
@@ -858,11 +859,18 @@ int cmd_mtp_eval(const Args& a) {
       }
       cost[T] = best;
     }
-    for (int T = K + 1; T >= 1; --T) cost[T] /= cost[1];
+    for (int T = maxT; T >= 1; --T) cost[T] /= cost[1];
     eng.rewind(0);
   }
 
   long n_bases = 0;
+  // Tree drafting: per base, the rank of the actual token among the drafter's (adjusted) logits at
+  // each depth of the teacher-forced chain, capped at kRanks (= not in any tree). Along the actual
+  // path a tree node's children are exactly that chain's candidates, so a tree (a prefix-closed set
+  // of rank sequences) accepts the longest prefix of these ranks that is one of its nodes.
+  constexpr int kRanks = 8;
+  std::vector<std::vector<uint8_t>> ranks;
+  std::vector<int> rank_prompt;
   std::vector<long> hist_len(K + 1, 0);           // greedy chain: leading matches (argmax q == token)
   std::vector<double> e_spec(K + 1, 0), e_greedy(K + 1, 0);  // sum over bases of accepted drafts, chain length k
   std::vector<double> a_spec(K + 1, 0), a_greedy(K + 1, 0);  // mean per-depth acceptance
@@ -904,12 +912,20 @@ int cmd_mtp_eval(const Args& a) {
         memcpy(hid.data(), hs[b].data(), sizeof(float) * H);
         bool alive = true;
         int len = 0;
+        std::vector<uint8_t> rk(K, kRanks);
         double ps = 1, pg = 1;
         for (int j = 1; j <= K; ++j) {
           eng.embed_row(all[b + j - 1], emb.data());
           dr.step(emb.data(), hid.data(), v, b, b, dlog.data(), hnext.data());
           std::swap(hid, hnext);
-          const SparseDist q = sampler_dist(smp.adjusted_logits(dlog.data(), all.data(), b + j), V, so);
+          const float* adj = smp.adjusted_logits(dlog.data(), all.data(), b + j);
+          {
+            const float la = adj[all[b + j]];
+            int r = 0;
+            for (int i = 0; i < V && r < kRanks; ++i) r += adj[i] > la || (adj[i] == la && i < all[b + j]);
+            rk[j - 1] = (uint8_t)std::min(r, kRanks);
+          }
+          const SparseDist q = sampler_dist(adj, V, so);
           int qa = 0;
           for (int i = 1; i < V; ++i)
             if (dlog[i] > dlog[qa]) qa = i;
@@ -923,6 +939,8 @@ int cmd_mtp_eval(const Args& a) {
         t_draft += now_s() - t0;
         n_draft += K;
         hist_len[len]++;
+        ranks.push_back(rk);
+        rank_prompt.push_back((int)pi);
         n_bases++;
         hs.erase(b), pd.erase(b);
       }
@@ -948,6 +966,77 @@ int cmd_mtp_eval(const Args& a) {
   for (int k = 1; k <= K; ++k) {
     const double ts = 1 + e_spec[k] / nb, tg = 1 + e_greedy[k] / nb, step = cost[k + 1] + k * d_cost;
     printf("  %d       %.2f | %.2f                         %.2fx | %.2fx\n", k, ts, tg, ts / step, tg / step);
+  }
+
+  // Trees: the best tree with N nodes is the N most frequent rank prefixes (a prefix is at least as
+  // frequent as its extensions, so the set is prefix-closed). Fitted on one half of the prompts and
+  // scored on the other (2-fold by prompt parity, averaged), so it is not judged on its own data.
+  // Verification runs the last accepted token + N nodes (T = N + 1); drafting costs one drafter
+  // pass per tree level (batched), --draft-cost each.
+  auto key = [&](const std::vector<uint8_t>& r, int len) {
+    uint64_t k = 0;
+    for (int i = 0; i < len; ++i) k = k * 16 + r[i] + 1;
+    return k;
+  };
+  struct Node { uint64_t k; int depth; double f; };
+  auto fit = [&](int fold) {
+    std::map<uint64_t, std::pair<int, double>> cnt;  // prefix -> (depth, count)
+    for (size_t i = 0; i < ranks.size(); ++i) {
+      if ((rank_prompt[i] & 1) != fold) continue;
+      for (int d = 1; d <= K && ranks[i][d - 1] < kRanks; ++d) {
+        auto& e = cnt[key(ranks[i], d)];
+        e.first = d, e.second += 1;
+      }
+    }
+    std::vector<Node> v;
+    for (auto& [k, e] : cnt) v.push_back({k, e.first, e.second});
+    std::sort(v.begin(), v.end(), [](const Node& a, const Node& b) { return a.f > b.f || (a.f == b.f && a.depth < b.depth); });
+    return v;
+  };
+  auto score = [&](const std::vector<Node>& tree, size_t n_nodes, int fold, int* depth) {
+    std::set<uint64_t> in;
+    *depth = 0;
+    for (size_t i = 0; i < std::min(n_nodes, tree.size()); ++i) in.insert(tree[i].k), *depth = std::max(*depth, tree[i].depth);
+    double acc = 0;
+    long n = 0;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+      if ((rank_prompt[i] & 1) == fold) continue;
+      int len = 0;
+      while (len < K && ranks[i][len] < kRanks && in.count(key(ranks[i], len + 1))) ++len;
+      acc += len, ++n;
+    }
+    return n ? acc / n : 0.0;
+  };
+  const std::vector<Node> trees[2] = {fit(0), fit(1)};
+  const bool two_folds = std::set<int>(rank_prompt.begin(), rank_prompt.end()).size() > 1;
+  printf("\ntree drafting (target samples, continue while its token is a child; %s):\n",
+         two_folds ? "tree fitted on half the prompts, scored on the other half" : "fitted and scored on the same prompt");
+  printf("nodes  depth  tokens/step  verify cost  projected speedup   (chain: k nodes in a line)\n");
+  for (int nn : {1, 2, 3, 4, 5, 6, 8, 10, 12, 15}) {
+    if (nn + 1 > maxT) break;
+    double tok = 0;
+    int depth = 0, folds = 0;
+    for (int f = 0; f < 2; ++f) {
+      if (two_folds || f == 0) {
+        int d;
+        tok += score(trees[f], nn, two_folds ? f : 1 - f, &d);  // single prompt: score on the fit data
+        depth = std::max(depth, d), ++folds;
+      }
+    }
+    tok = 1 + tok / folds;
+    const double step = cost[nn + 1] + depth * d_cost;
+    const double chain = nn <= K ? 1 + e_greedy[nn] / nb : 0;
+    printf("  %-2d    %d      %.2f         %.2fx        %.2fx%s\n", nn, depth, tok, cost[nn + 1], tok / step,
+           chain > 0 ? strf("   (chain %.2f -> %.2fx)", chain, chain / (cost[nn + 1] + nn * d_cost)).c_str() : "");
+  }
+  {  // the shape of the 15-node tree of fold 0, as rank paths
+    printf("15-node tree (ranks along each path):");
+    for (size_t i = 0; i < std::min<size_t>(15, trees[0].size()); ++i) {
+      std::string path;
+      for (uint64_t k = trees[0][i].k; k; k /= 16) path = std::to_string(k % 16 - 1) + (path.empty() ? "" : ",") + path;
+      printf(" [%s]", path.c_str());
+    }
+    printf("\n");
   }
   return 0;
 }
