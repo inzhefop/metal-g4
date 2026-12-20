@@ -7,8 +7,9 @@
 // ~2x a decode step for up to 16 tokens) and walks it: at each node the target's own sampler
 // draws the next token from the node's logits; if a child holds that token the walk continues
 // there, else the drawn token ends the step. Every token is therefore drawn from the target
-// model's distribution exactly as in plain decoding (same sampler, same context): the output
-// distribution is unchanged, only the RNG stream differs. Measured acceptance (lunelight q4k,
+// model's distribution as in plain decoding (same sampler, same context): the output
+// distribution is unchanged, only the RNG stream differs (and greedy near-ties ~0.01 apart can
+// flip: verify rows run on the tensor-op matvec, ~1e-4 KL from the decode kernels). Measured acceptance (lunelight q4k,
 // roleplay prompts, 15 nodes): ~2.9 tokens per step sampled, ~3.1 greedy.
 //
 // The tree shape (rank paths: [0, 1] = the best drafter token, then its second-best follower) was

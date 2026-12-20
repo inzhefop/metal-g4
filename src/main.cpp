@@ -20,6 +20,7 @@
 
 #include "convert/convert.h"
 #include "convert/quant_eval.h"
+#include "model/drafter.h"
 #include "model/format.h"
 #include "model/imatrix.h"
 #include "model/vision.h"
@@ -124,7 +125,7 @@ std::vector<std::string> cmd_options(const std::string& cmd) {
   if (cmd == "convert")
     return {"-o", "--quant", "--group", "--embed-quant", "--override", "--no-qat", "--imatrix", "--legacy-quant",
             "--no-vision"};
-  if (cmd == "convert-vision") return {"-o"};
+  if (cmd == "convert-vision" || cmd == "convert-drafter") return {"-o"};
   if (cmd == "quant-alloc") return {"--imatrix", "--budget", "--rows"};
   if (cmd == "quant-eval") return {"--imatrix", "--layers", "--rows"};
   if (cmd == "rm") return {"--cache", "--cache-dir", "--yes"};
@@ -224,14 +225,18 @@ const CmdHelp kCmds[] = {
      "metal-g4 convert-vision ORG/REPO[@REV] | DIR [-o FILE.g4v]\n\n"
      "Writes models/<repo>.g4v (q8, ~0.65 GB). Finetunes usually keep Google's tower unchanged; for one\n"
      "without a tower, convert google/gemma-4-31B-it's and pass it with --vision FILE."},
-    {"models", "Models", "list models, vision towers, downloads and cache use", "metal-g4 models"},
+    {"convert-drafter", "Models", "convert a Gemma 4 assistant (MTP) drafter for --drafter",
+     "metal-g4 convert-drafter ORG/REPO[@REV] | DIR [-o FILE.g4d]\n\n"
+     "Writes models/<repo>.g4d (q4, ~0.25 GB): --drafter <repo or name> then loads it instead of\n"
+     "quantising the 0.9 GB download at every start. The download in cache/hf can be deleted after."},
+    {"models", "Models", "list models, vision towers, drafters, downloads and cache use", "metal-g4 models"},
     {"rm", "Models", "delete a model (and its saved chats), a download, or saved chats only",
-     "metal-g4 rm MODEL | VISION.g4v | ORG/REPO [--yes]\n"
+     "metal-g4 rm MODEL | VISION.g4v | DRAFTER.g4d | ORG/REPO [--yes]\n"
      "metal-g4 rm --cache [MODEL] [--cache-dir DIR] [--yes]\n\n"
      "  --cache                    delete only saved chats (SSD prompt cache): of MODEL, or of all models\n\n"
      "Lists what will be deleted with sizes and asks for confirmation unless --yes is given.\n"
      "Stop metal-g4 serve first: it saves the current chat again on exit."},
-    {"info", "Models", "provenance and quantization mix of a model", "metal-g4 info MODEL | VISION.g4v"},
+    {"info", "Models", "provenance and quantization mix of a model", "metal-g4 info MODEL | VISION.g4v | DRAFTER.g4d"},
     {"calib", "Quantization", "record activation statistics for --imatrix",
      "metal-g4 calib -m MODEL -f TEXT[,TEXT...] -o STATS.g4im [--window 4096]\n\n"
      "Run on a high-precision conversion (q8) with text like your use (chat-formatted + prose);\n"
@@ -285,8 +290,9 @@ const CmdHelp kCmds[] = {
      "  --vision [FILE]            image input: load the vision tower (models/<model or repo>.g4v,\n"
      "                             or FILE); ~0.7 GB weights + scratch for the --image-tokens budget\n"
      "  --image-tokens N           largest image budget, 70|140|280|560|1120 soft tokens (280)\n"
-     "  --drafter REPO|DIR         speculative decoding with a Gemma 4 31B assistant (MTP) drafter: an HF\n"
-     "                             repo or dir with model_type gemma4_assistant (run, serve); same\n"
+     "  --drafter NAME|REPO|DIR    speculative decoding with a Gemma 4 31B assistant (MTP) drafter: a\n"
+     "                             .g4d in models/ (convert-drafter), an HF repo or a checkpoint dir\n"
+     "                             (model_type gemma4_assistant) (run, serve); same\n"
      "                             output distribution, ~1.3x faster sampled / ~1.6x greedy; +0.3 GB\n"
      "  --spec-nodes N             draft tokens per step, 1..15 (15)\n"
      "  --no-spec                  turn speculative decoding off (over a --drafter in defaults.conf)\n"
@@ -519,12 +525,31 @@ EngineOptions engine_opts(const Args& a) {
 
 // Speculative decoding: --drafter REPO|DIR loads a Gemma 4 assistant drafter; --no-spec turns it off
 // again (e.g. over a defaults.conf entry). Returns the draft nodes per step (0 = off).
+// --drafter value: a .g4d file or checkpoint folder, a name in models/ (with or without .g4d), or an
+// HF repo id — its converted models/<repo>.g4d if there, else the download (quantised at startup).
+std::string drafter_source(const std::string& v) {
+  namespace fs = std::filesystem;
+  if (fs::exists(v)) return v;
+  for (const std::string& p : {data_path("models/" + v), data_path("models/" + v + ".g4d")})
+    if (fs::exists(p)) return p;
+  if (const std::string p = default_drafter_path(v); fs::is_regular_file(p)) {
+    try {
+      if (read_g4d(p).provenance.str_or("source", "") == v) return p;
+    } catch (const std::exception&) {
+    }
+  }
+  G4_CHECK(std::count(v.begin(), v.end(), '/') == 1, "drafter '%s' not found (as a path, in %s, or as org/repo)",
+           v.c_str(), data_path("models").c_str());
+  return hf_resolve(v);
+}
+
 int spec_opts(const Args& a, EngineOptions* o) {
   if (!a.flag("--drafter") || a.flag("--no-spec")) return 0;
-  o->drafter_path = hf_resolve(a.get("--drafter"));
+  o->drafter_path = drafter_source(a.get("--drafter"));
   const int n = a.geti("--spec-nodes", 15);
   G4_CHECK(n >= 1 && n <= 15, "--spec-nodes must be 1..15");
   g_spec_note = std::filesystem::path(o->drafter_path).filename().string() +
+                (std::filesystem::is_directory(o->drafter_path) ? term::dim(stderr, " (quantised at startup: convert-drafter saves that)") : "") +
                 term::dim(stderr, strf("  speculative decoding · %d draft tokens per step (--no-spec: off)", n));
   return n;
 }
@@ -870,7 +895,8 @@ double prob_of(const SparseDist& p, int id) {
 // change into ~1e-3 KL); expect KL <= ~3e-4 and equal top-1 everywhere.
 int cmd_spec_check(const Args& a) {
   EngineOptions eo = engine_opts(a);
-  const std::string ddir = hf_resolve(a.get("--drafter"));
+  const std::string ddir = drafter_source(a.get("--drafter"));
+  G4_CHECK(std::filesystem::is_directory(ddir), "spec-check needs the drafter checkpoint folder (the CPU reference reads it)");
   eo.drafter_path = ddir;
   Engine eng(eo);
   const int V = eng.config().vocab, H = eng.config().hidden;
@@ -1431,6 +1457,24 @@ int cmd_models(const Args& a) {
     if (nm.size() < 36) nm.append(36 - nm.size(), ' ');
     printf("  %s %8s  %s\n", term::bold(out, nm).c_str(), term::bytes((double)dir_bytes(f)).c_str(), info.c_str());
   }
+  std::vector<fs::path> drafters;
+  for (auto& e : fs::directory_iterator(data_path("models"), ec))
+    if (e.path().extension() == ".g4d") drafters.push_back(e.path());
+  std::sort(drafters.begin(), drafters.end());
+  if (!drafters.empty())
+    printf("%s %s\n", term::accent(out, "models/").c_str(), term::dim(out, "drafters (--drafter, speculative decoding)").c_str());
+  for (auto& f : drafters) {
+    std::string info;
+    try {
+      const G4dFile g = read_g4d(f.string());
+      info = g.provenance.str_or("source", "?") + "  " + g.provenance.str_or("format", "?");
+    } catch (const std::exception& e) {
+      info = std::string("unreadable: ") + e.what();
+    }
+    std::string nm = f.filename().string();
+    if (nm.size() < 36) nm.append(36 - nm.size(), ' ');
+    printf("  %s %8s  %s\n", term::bold(out, nm).c_str(), term::bytes((double)dir_bytes(f)).c_str(), info.c_str());
+  }
   printf("%s %s\n", term::accent(out, "cache/hf/").c_str(),
          term::dim(out, "Hugging Face downloads, only needed to convert again").c_str());
   bool any = false;
@@ -1487,10 +1531,11 @@ int cmd_rm(const Args& a) {
     } else {
       const std::string path = model_path(name);
       const std::string ext = fs::path(path).extension().string();
-      G4_CHECK(ext == ".g4m" || ext == ".g4v", "%s is not a .g4m model or .g4v vision tower", path.c_str());
+      G4_CHECK(ext == ".g4m" || ext == ".g4v" || ext == ".g4d", "%s is not a .g4m model, .g4v vision tower or .g4d drafter",
+               path.c_str());
       targets.push_back(path);
-      if (ext == ".g4v") {
-        what = "vision tower " + fs::path(path).filename().string();
+      if (ext == ".g4v" || ext == ".g4d") {
+        what = (ext == ".g4v" ? "vision tower " : "drafter ") + fs::path(path).filename().string();
       } else {
         what = "model " + fs::path(path).stem().string();
         try {
@@ -1541,9 +1586,18 @@ int cmd_info_vision(const std::string& path) {
 }
 
 int cmd_info(const Args& a) {
-  G4_CHECK(!a.pos.empty(), "usage: metal-g4 info model.g4m | vision.g4v");
+  G4_CHECK(!a.pos.empty(), "usage: metal-g4 info model.g4m | vision.g4v | drafter.g4d");
   const std::string path = model_path(a.pos[0]);
   if (std::filesystem::path(path).extension() == ".g4v") return cmd_info_vision(path);
+  if (std::filesystem::path(path).extension() == ".g4d") {
+    const G4dFile g = read_g4d(path);
+    const DrafterConfig c = drafter_config(g.config);
+    printf("provenance: %s\n", g.provenance.dump().c_str());
+    printf("drafter: Gemma 4 assistant, %d layers (hidden %d, ffn %d, %d heads), for hidden %d / vocab %d\n", c.n_layers,
+           c.D, c.F, c.n_heads, c.B, c.vocab);
+    printf("data: %.2f GB weights + %.1f KB norms\n", g.w_bytes / kGiB, g.small_bytes / 1024.0);
+    return 0;
+  }
   G4mHeader h = G4mHeader::read(path);
   std::string why;
   if (std::string v = find_vision_file(path, h, &why); !v.empty())
@@ -1731,6 +1785,11 @@ int main(int argc, char** argv) {
         if (have) log_info("vision tower: %s is already there", vp.c_str());
         else convert_vision(o.source, vp);
       }
+      return 0;
+    }
+    if (cmd == "convert-drafter") {
+      G4_CHECK(a.pos.size() == 1, "usage: metal-g4 convert-drafter <hf-repo|dir> [-o file.g4d]");
+      convert_drafter(a.pos[0], a.get("-o", default_drafter_path(a.pos[0])));
       return 0;
     }
     if (cmd == "convert-vision") {

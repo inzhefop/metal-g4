@@ -42,8 +42,8 @@ struct EngineOptions {
   // (an image's soft tokens are always computed in one chunk: they attend to each other).
   std::string vision_path;
   int image_tokens = 280;
-  // Speculative decoding: directory of a Gemma 4 assistant ("MTP") drafter (config.json +
-  // safetensors; empty = none). Loaded at init, quantised to q4 (~0.3 GB with its buffers).
+  // Speculative decoding: a Gemma 4 assistant ("MTP") drafter, as a .g4d file (convert-drafter) or
+  // a checkpoint folder (config.json + safetensors, quantised at init); empty = none. ~0.3 GB.
   std::string drafter_path;
 };
 

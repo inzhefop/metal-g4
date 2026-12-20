@@ -47,6 +47,7 @@ add_library(g4core STATIC
   src/model/format.cpp
   src/model/tokenizer.cpp
   src/model/vision.cpp
+  src/model/drafter.cpp
   src/vision/image.cpp
   src/vision/image_decode.mm
   src/convert/safetensors.cpp

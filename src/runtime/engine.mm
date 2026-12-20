@@ -9,14 +9,15 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <mutex>
 #include <thread>
 
-#include "convert/safetensors.h"
 #include "kernels/shared.h"
+#include "model/drafter.h"
 #include "model/format.h"
 #include "runtime/kv_rope.h"
 #include "runtime/metal.h"
@@ -69,7 +70,7 @@ struct Layer {
 // 4 small decoder layers that attend to the target's K/V of its last sliding / last full layer
 // (q_proj / o_proj only), fed concat(target_embed(token) * embed_scale, hidden) through
 // pre_projection; a tied 262144-row head and post_projection (the next step's hidden). Weights are
-// quantised to q4a_g64 at load (0.25 GB) and run on the target's kernels. Mirrors runtime/mtp_cpu.cpp.
+// q4a_g64 (model/drafter.h: layout, .g4d file) and run on the target's kernels. Mirrors runtime/mtp_cpu.cpp.
 struct DLayer {
   bool full = false;
   int hd = 0, qdim = 0, target = 0;  // target: the target layer whose K/V it reads
@@ -250,9 +251,7 @@ struct Engine::Impl {
   bool tree_mode = false;
   std::vector<int> tree_toks;
   std::unique_ptr<Drafter> drafter;
-  void load_drafter(const std::string& dir);
-  QW pack_qw(id<MTLBuffer> buf, uint64_t& cursor, const SafetensorsModel& m, const std::vector<std::string>& names,
-             int rows_each, int cols, bool fill);
+  void load_drafter(const std::string& path);
   void qw_pipes(QW& w);
   void encode_draft(id<MTLComputeCommandEncoder> enc, int n);
 };
@@ -1743,132 +1742,94 @@ const float* Engine::forward_all(const int* toks, int n) {
 
 // ---- speculative decoding ----------------------------------------------------------------------
 
-// Quantise rows from the drafter checkpoint (names stacked: e.g. gate then up) into buf at cursor
-// as q4a_g64 (fill = false: only advance the cursor, to size the buffer). q4 vs q8 drafter on 6
-// roleplay prompts: 3.19 vs 3.12 tokens per step (noise), drafting 8.6 vs 11.4 ms per step.
-QW Engine::Impl::pack_qw(id<MTLBuffer> buf, uint64_t& cursor, const SafetensorsModel& m,
-                         const std::vector<std::string>& names, int rows_each, int cols, bool fill) {
-  QW w;
-  w.spec = QuantSpec{4, 64, false};
-  w.rows = rows_each * (int)names.size();
-  w.cols = cols;
-  auto carve = [&](uint64_t n) {
-    const uint64_t off = align_up(cursor, 256);
-    cursor = off + n;
-    return off;
-  };
-  const uint64_t oq = carve(w.spec.q_bytes(w.rows, cols)), os = carve(w.spec.s_bytes(w.rows, cols)),
-                 ob = carve(w.spec.b_bytes(w.rows, cols));
-  if (!fill) return w;
-  w.q = {buf, oq};
-  w.s = {buf, os};
-  w.b = {buf, ob};
-  uint8_t* base = (uint8_t*)buf.contents;
-  std::vector<float> f((size_t)rows_each * cols);
-  for (size_t k = 0; k < names.size(); ++k) {
-    const TensorView& t = m.get(names[k]);
-    G4_CHECK(t.numel() == (int64_t)rows_each * cols, "drafter %s: %lld values, expected %d x %d", names[k].c_str(),
-             (long long)t.numel(), rows_each, cols);
-    t.to_f32(0, t.numel(), f.data());
-    const uint64_t r0 = (uint64_t)k * rows_each;
-    quantize_rows(f.data(), rows_each, cols, w.spec, base + oq + w.spec.q_bytes(r0, cols),
-                  (uint16_t*)(base + os + w.spec.s_bytes(r0, cols)), (uint16_t*)(base + ob + w.spec.b_bytes(r0, cols)));
-  }
-  qw_pipes(w);
-  return w;
-}
-
-void Engine::Impl::load_drafter(const std::string& dir) {
+// Drafter weights: a .g4d file (already quantised; metal-g4 convert-drafter) or a Hugging Face
+// checkpoint folder (quantised now, ~1 s). Both fill the same two buffers (model/drafter.h).
+void Engine::Impl::load_drafter(const std::string& path) {
+  namespace fs = std::filesystem;
   const ModelConfig& c = hdr.cfg;
   G4_CHECK(tc_mv, "speculative decoding needs the tensor-op matvec (unset G4_NO_MPP / G4_NO_TC_MV)");
-  std::ifstream f(dir + "/config.json");
-  G4_CHECK(f, "drafter: %s/config.json not found", dir.c_str());
-  std::stringstream ss;
-  ss << f.rdbuf();
-  const Json cfg = Json::parse(ss.str());
-  G4_CHECK(cfg.str_or("model_type", "") == "gemma4_assistant", "drafter %s is not a Gemma 4 assistant (model_type %s)",
-           dir.c_str(), cfg.str_or("model_type", "?").c_str());
-  G4_CHECK(!cfg.has("use_ordered_embeddings") || !cfg["use_ordered_embeddings"].boolean(),
-           "drafters with ordered (centroid) embeddings are not supported");
-  const Json& tc = cfg["text_config"];
-  auto d = std::make_unique<Drafter>();
-  d->D = (int)tc["hidden_size"].i64();
-  d->F = (int)tc["intermediate_size"].i64();
-  d->B = (int)cfg["backbone_hidden_size"].i64();
-  const int n_layers = (int)tc["num_hidden_layers"].i64();
-  const Json& rp = tc["rope_parameters"];
+  const bool file = fs::is_regular_file(path);
+  G4dFile g;
+  Json cfgj;
+  if (file) {
+    g = read_g4d(path);
+    cfgj = g.config;
+  } else {
+    std::ifstream f(path + "/config.json");
+    G4_CHECK(f, "drafter: %s/config.json not found", path.c_str());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    cfgj = Json::parse(ss.str());
+  }
+  const DrafterConfig dc = drafter_config(cfgj);
   // The drafter's attention runs on the target's kernels and K/V: everything that shapes it must match.
-  G4_CHECK(d->B == c.hidden && (int)tc["vocab_size"].i64() == c.vocab, "drafter is for another backbone (hidden %d, vocab %lld)",
-           d->B, (long long)tc["vocab_size"].i64());
-  G4_CHECK((int)tc["num_attention_heads"].i64() == c.n_heads && (int)tc["head_dim"].i64() == c.swa_head_dim &&
-               (int)tc["global_head_dim"].i64() == c.full_head_dim && (int)tc["sliding_window"].i64() == c.swa_window &&
-               (int)tc["num_kv_shared_layers"].i64() == n_layers,
+  G4_CHECK(dc.B == c.hidden && dc.vocab == c.vocab, "drafter is for another model (hidden %d, vocab %d)", dc.B, dc.vocab);
+  G4_CHECK(dc.n_heads == c.n_heads && dc.swa_hd == c.swa_head_dim && dc.full_hd == c.full_head_dim &&
+               dc.window == c.swa_window,
            "drafter attention does not match the target model");
-  G4_CHECK((float)rp["sliding_attention"].num_or("rope_theta", 1e4) == c.swa_rope_theta &&
-               (float)rp["full_attention"].num_or("rope_theta", 1e6) == c.full_rope_theta &&
-               (int)(rp["full_attention"].num_or("partial_rotary_factor", 1.0) * c.full_head_dim) / 2 == c.full_rope_pairs(),
+  G4_CHECK(dc.swa_theta == c.swa_rope_theta && dc.full_theta == c.full_rope_theta &&
+               (int)(dc.full_partial * c.full_head_dim) / 2 == c.full_rope_pairs(),
            "drafter RoPE does not match the target model");
-  G4_CHECK(d->D % 128 == 0 && d->F % 128 == 0 && d->D <= 8192, "drafter shape");
+  const DrafterLayout lay = drafter_layout(dc);
   int ls = -1, lf = -1;
   for (int l = 0; l < c.n_layers; ++l) (c.is_full(l) ? lf : ls) = l;
 
-  SafetensorsModel m(dir);
-  auto layer_name = [](int l, const char* n) { return strf("model.layers.%d.%s", l, n); };
-  // Two passes: size everything, then allocate and quantise into place.
-  id<MTLBuffer> wbuf = nil;
-  for (int pass = 0; pass < 2; ++pass) {
-    const bool fill = pass == 1;
-    uint64_t cur = 0;
-    d->pre = pack_qw(wbuf, cur, m, {"pre_projection.weight"}, d->D, 2 * d->B, fill);
-    d->post = pack_qw(wbuf, cur, m, {"post_projection.weight"}, d->B, d->D, fill);
-    d->head = pack_qw(wbuf, cur, m, {"model.embed_tokens.weight"}, c.vocab, d->D, fill);
-    d->layers.resize(n_layers);
-    for (int l = 0; l < n_layers; ++l) {
-      DLayer& L = d->layers[l];
-      L.full = tc["layer_types"][(size_t)l].str() == "full_attention";
-      L.hd = L.full ? c.full_head_dim : c.swa_head_dim;
-      L.qdim = c.n_heads * L.hd;
-      L.target = L.full ? lf : ls;
-      L.q = pack_qw(wbuf, cur, m, {layer_name(l, "self_attn.q_proj.weight")}, L.qdim, d->D, fill);
-      L.o = pack_qw(wbuf, cur, m, {layer_name(l, "self_attn.o_proj.weight")}, d->D, L.qdim, fill);
-      L.gate_up = pack_qw(wbuf, cur, m, {layer_name(l, "mlp.gate_proj.weight"), layer_name(l, "mlp.up_proj.weight")}, d->F,
-                          d->D, fill);
-      L.down = pack_qw(wbuf, cur, m, {layer_name(l, "mlp.down_proj.weight")}, d->D, d->F, fill);
-      d->qmax = std::max(d->qmax, L.qdim);
-    }
-    if (!fill) wbuf = gpu.alloc("drafter_weights_q4", cur);
-  }
-  // Norm weights and layer scalars (fp32).
-  {
-    uint64_t n = (uint64_t)d->D + 1;  // final norm, one
-    for (const DLayer& L : d->layers) n += 4 * (uint64_t)d->D + L.hd + 1;
-    d->small = gpu.alloc("drafter_norms", n * 4);
-    float* base = (float*)d->small.contents;
-    uint64_t off = 0;
-    auto put = [&](const std::string& name, int64_t numel, float dflt) {
-      WRef r{d->small, off * 4};
-      if (m.has(name)) {
-        const TensorView& t = m.get(name);
-        G4_CHECK(t.numel() == numel, "drafter %s: %lld values, expected %lld", name.c_str(), (long long)t.numel(),
-                 (long long)numel);
-        t.to_f32(0, numel, base + off);
-      } else {
-        G4_CHECK(dflt != 0.0f, "drafter tensor %s missing", name.c_str());
-        std::fill(base + off, base + off + numel, dflt);
+  auto d = std::make_unique<Drafter>();
+  d->D = dc.D;
+  d->F = dc.F;
+  d->B = dc.B;
+  d->w = gpu.alloc(strf("drafter_weights_%s", std::string("q4a_g64").c_str()), lay.w_bytes);
+  d->small = gpu.alloc("drafter_norms", lay.small_floats * 4);
+  if (file) {
+    const int fd = open(path.c_str(), O_RDONLY);
+    G4_CHECK(fd >= 0, "open %s", path.c_str());
+    auto rd = [&](void* dst, uint64_t n, uint64_t off) {
+      for (uint64_t done = 0; done < n;) {
+        const ssize_t r = pread(fd, (uint8_t*)dst + done, n - done, (off_t)(off + done));
+        G4_CHECK(r > 0, "read %s failed", path.c_str());
+        done += (uint64_t)r;
       }
-      off += (uint64_t)numel;
-      return r;
     };
-    d->norm = put("model.norm.weight", d->D, 0.0f);
-    for (int l = 0; l < n_layers; ++l) {
-      DLayer& L = d->layers[l];
-      L.in_norm = put(layer_name(l, "input_layernorm.weight"), d->D, 0.0f);
-      L.q_norm = put(layer_name(l, "self_attn.q_norm.weight"), L.hd, 0.0f);
-      L.post_attn_norm = put(layer_name(l, "post_attention_layernorm.weight"), d->D, 0.0f);
-      L.pre_ffn_norm = put(layer_name(l, "pre_feedforward_layernorm.weight"), d->D, 0.0f);
-      L.post_ffn_norm = put(layer_name(l, "post_feedforward_layernorm.weight"), d->D, 0.0f);
-      L.scalar = put(layer_name(l, "layer_scalar"), 1, 1.0f);
-    }
+    rd(d->w.contents, g.w_bytes, g.data_offset);
+    rd(d->small.contents, g.small_bytes, g.data_offset + g.w_bytes);
+    close(fd);
+  } else {
+    drafter_quantize(path, dc, lay, (uint8_t*)d->w.contents, (float*)d->small.contents);
+  }
+  auto qw = [&](const DMat& m) {
+    QW w;
+    w.q = {d->w, m.q};
+    w.s = {d->w, m.s};
+    w.b = {d->w, m.b};
+    w.rows = m.rows;
+    w.cols = m.cols;
+    w.spec = kDrafterSpec;
+    qw_pipes(w);
+    return w;
+  };
+  auto vec = [&](uint64_t off) { return WRef{d->small, off * 4}; };
+  d->pre = qw(lay.pre);
+  d->post = qw(lay.post);
+  d->head = qw(lay.head);
+  d->norm = vec(lay.norm);
+  for (const DLayerLayout& s : lay.layers) {
+    DLayer L;
+    L.full = s.full;
+    L.hd = s.hd;
+    L.qdim = s.qdim;
+    L.target = s.full ? lf : ls;
+    L.q = qw(s.q);
+    L.o = qw(s.o);
+    L.gate_up = qw(s.gate_up);
+    L.down = qw(s.down);
+    L.in_norm = vec(s.in_norm);
+    L.q_norm = vec(s.q_norm);
+    L.post_attn_norm = vec(s.post_attn_norm);
+    L.pre_ffn_norm = vec(s.pre_ffn_norm);
+    L.post_ffn_norm = vec(s.post_ffn_norm);
+    L.scalar = vec(s.scalar);
+    d->qmax = std::max(d->qmax, L.qdim);
+    d->layers.push_back(L);
   }
   const uint64_t R = kTcMaxT;
   d->in = gpu.alloc("drafter_in", R * 2 * d->B * 4);
@@ -1888,7 +1849,8 @@ void Engine::Impl::load_drafter(const std::string& dir) {
   // Rows >= n of the bf16 inputs feed discarded matrix-unit columns: they must be finite.
   for (id<MTLBuffer> b : {d->in16, d->xn16, d->att16, d->h16}) memset(b.contents, 0, b.length);
   if (opt.memory_detail)
-    log_info("drafter: %s (%d layers, hidden %d, q4: %.2f GB)", dir.c_str(), n_layers, d->D, wbuf.length / kGiB);
+    log_info("drafter: %s (%zu layers, hidden %d, %s: %.2f GB)", path.c_str(), d->layers.size(), d->D,
+             std::string("q4a_g64").c_str(), d->w.length / kGiB);
   drafter = std::move(d);
 }
 

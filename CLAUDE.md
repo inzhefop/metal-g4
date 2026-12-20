@@ -67,6 +67,8 @@ cmake -S . -B build && cmake --build build -j 12        # builds metal-g4, metal
       # context size ≤ --ctx
       # run/serve: --drafter REPO|DIR [--spec-nodes 15] [--no-spec]: speculative decoding (runtime/spec.h);
       # run -i: /spec toggles it
+./build/metal-g4 convert-drafter NeuR0mancR/Scotoma-2-31B-MTP   # -> models/Scotoma-2-31B-MTP.g4d (q4, 0.25 GB);
+      # --drafter then takes the name, the repo id (finds the .g4d) or a path
 ./build/metal-g4 spec-check -m <model.g4m> --drafter REPO|DIR --ids "..." --kv f16  # tree verify / accept /
       # GPU drafter vs plain paths + CPU drafter (expect KL ≤ ~3e-4 for the tree, ≤ ~0.03 for the q4 drafter)
 ./build/metal-g4 chat-template --messages msgs.json [--think]    # debug: print the Gemma 4 rendering
@@ -298,13 +300,15 @@ q4k → q5 → q6, embed q6 → q8): +3% (0.53 GB) mostly upgrades `o` and late-
   prefill GEMM on tensor ops (bf16 activations read from device × fp16-dequantized weight tile in
   threadgroup memory → fp32), `qmm.metal` fp32 fallback GEMM (`G4_NO_MPP`), `norm.metal`
   embed/rmsnorm/add_norm/qkv_prep/geglu/softcap/to_bf16, `attn.metal` attention + split-K reduce.
-- Speculative decoding (`--drafter`): `runtime/spec.*` `Decoder` (run's `generate`, the server loop;
+- Speculative decoding (`--drafter`; drafter weights: `model/drafter.*` layout + `.g4d` file from
+  `metal-g4 convert-drafter`, or a checkpoint folder quantised at init): `runtime/spec.*` `Decoder` (run's `generate`, the server loop;
   `next()` / `finish(keep_last)` replace sample + forward) drafts a static rank tree (`kTreePaths`,
   fitted with `mtp-eval --k 7`) level by level with `Engine::draft` (Gemma 4 assistant on the GPU:
   `load_drafter` quantises it to q4a_g64 at init, `encode_draft` runs it on the target's kernels
   and reads the target's last sliding / full layer K/V), verifies it with `Engine::verify_tree`
   (tree mode: `AttnParams::tree` + `TreeInfo` — per-node RoPE position and ancestor mask in `attn` /
-  `qkv_prep`) and walks it with the normal sampler (lossless; greedy output identical), then
+  `qkv_prep`) and walks it with the normal sampler (lossless in distribution; greedy matches plain decoding up to near-ties ~0.01 apart, since
+  verify rows run on `qmv_tc`, not `qmv`), then
   `accept_tree` moves the path's K/V into place on the CPU. Falls back to plain steps near --ctx.
 - `src/runtime/prompt_cache.*` — `PromptCache`: chooses memory vs. disk reuse per prompt, decides
   when to save (switching conversations, `save()` on exit / idle — never per token), append vs.
@@ -468,7 +472,8 @@ Speculative decoding (measured 2026-12-04; implemented 2026-12-20 with the MTP d
   above, q4 drafter (q4 vs q8: 3.19 vs 3.12 tokens per step on 6 RP prompts, drafting 8.6 vs 11.4 ms
   per step), verify ~74 ms (2.07× a decode step) at short context. Measured (lunelight q4k +
   Scotoma drafter, full power): RP temp 1 + min-p 0.05 + DRY 0.8: 26–27 → 33–35 tok/s (2.9–3.3 tokens
-  per step); greedy prose 27.5 → 44.4 tok/s (3.6 per step), output byte-identical; 4.7K-token
+  per step); greedy prose 27.5 → 44.4 tok/s (3.6 per step), output byte-identical with the q8
+  drafter, diverging after 412 chars at a 0.008-logit tie with the q4 one; 4.7K-token
   prompt, throttled machine: 20 → 22–24 tok/s. Drafting = 5 drafter passes (one per tree level,
   each a command buffer + CPU top-k over penalty-adjusted logits). Ideas not tried: GPU top-k to
   chain the drafter passes in one command buffer, trees fitted per sampler setting.

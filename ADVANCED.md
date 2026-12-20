@@ -114,7 +114,7 @@ Stop with Ctrl-C or SIGTERM. The running request is cancelled and the chat is sa
 | `--no-checkpoint` | — | drop the sliding-window checkpoint (saves ~0.67 GB of GPU memory, but regenerates after long replies reprocess the prompt) |
 | `--vision [FILE]` | off | image input: load the vision tower (see [Images](#images)) |
 | `--image-tokens N` | 280 | tokens per image: 70, 140, 280, 560 or 1120. More tokens show more detail but cost context and time. |
-| `--drafter REPO\|DIR` | off | `run` / `serve`: speculative decoding with a Gemma 4 assistant drafter (see [Speculative decoding](#speculative-decoding)) |
+| `--drafter NAME\|REPO\|DIR` | off | `run` / `serve`: speculative decoding with a Gemma 4 assistant drafter, a `.g4d` from `convert-drafter` or a download (see [Speculative decoding](#speculative-decoding)) |
 | `--spec-nodes N` | 15 | draft tokens per step, 1–15 |
 | `--no-spec` | — | turn speculative decoding off again (e.g. over a `--drafter` in `defaults.conf`) |
 | `--verbose` | — | list every GPU allocation and the weight-read speed at start |
@@ -126,6 +126,7 @@ metal-g4 models                                  # list models, downloads and sa
 metal-g4 rm <model | org/repo> [--yes]           # delete a model (+ its saved chats) or a download
 metal-g4 info <model>                            # provenance, quantization mix, bits/weight
 metal-g4 convert-vision <repo>                   # just the vision tower (models/<repo>.g4v)
+metal-g4 convert-drafter <repo>                  # speculative-decoding drafter (models/<repo>.g4d, q4)
 metal-g4 calib -m <model> -f a.txt[,b.txt] -o stats.g4im # activation statistics for --imatrix
 metal-g4 quant-alloc <repo> --imatrix stats.g4im --budget 0.5G # per-tensor precisions under a size budget
 metal-g4 quant-eval <repo> --imatrix stats.g4im  # compare 4-bit formats on sampled matrices
@@ -327,9 +328,16 @@ cache treats images like text: regenerates, follow-up messages and saved chats d
 ## Speculative decoding
 
 Gemma 4 has small companion "assistant" models (model type `gemma4_assistant`, ~0.5B parameters)
-trained to guess the next few tokens from the big model's hidden state. `--drafter` loads one
-(an HF repo id or a local folder; downloaded into `cache/hf/` like models, quantized to 4 bits at
-startup, +0.3 GB of GPU memory, +0.4 s load time) and generation then works in steps:
+trained to guess the next few tokens from the big model's hidden state. Convert one once, like a
+model, then pass it with `--drafter`:
+
+```sh
+./start.sh convert-drafter <org/drafter-repo>     # -> models/<repo>.g4d (4-bit, ~0.25 GB)
+./start.sh serve -m <model> --drafter <repo>      # the name, the repo id or a path all work
+```
+
+`--drafter` also takes the repo id or folder of an unconverted download (it is then quantized at
+every start, ~0.4 s). It costs +0.3 GB of GPU memory. Generation then works in steps:
 
 1. The drafter proposes a **tree** of candidates: its best guess for each of the next five
    tokens, plus second and third choices near the root (15 tokens by default, `--spec-nodes`).
@@ -340,7 +348,9 @@ startup, +0.3 GB of GPU memory, +0.4 s load time) and generation then works in s
    and draws again; the first token it didn't foresee ends the step.
 
 Every token therefore comes from the same distribution as without speculation (same sampler,
-same penalties), so quality is unchanged; with `--temp 0` the text is identical. What changes is
+same penalties), so quality is unchanged. With `--temp 0` the text matches a run without the
+drafter up to near-ties: the check pass computes logits with different kernels (differences of
+~1e-4 KL), so two candidates within ~0.01 of each other can swap. What changes is
 how many tokens one step yields: measured with a 31B roleplay finetune and a community drafter
 for it, ~3 tokens per step at temperature 1 + min-p + DRY (~3.1–3.6 greedy):
 
@@ -496,6 +506,7 @@ models/                      converted .g4m files
 cache/hf/                    Hugging Face downloads (cache/hf/<org>/<repo>; deletable after converting)
 cache/kv/                    saved prompt-cache states (cache/kv/<model key>/; capped by --cache-size)
 models/<repo>.g4v            vision towers (image input, --vision)
+models/<repo>.g4d            speculative-decoding drafters (--drafter)
 cache/<model>.g4im           calibration statistics for --imatrix (10 MB each, if you calibrate)
 build/                       build output
 ```
