@@ -214,7 +214,7 @@ def part1(a, t0):
 
 def part2(a, t0):
     print("Part 2: long context, decode kernels vs prefill kernels (same model)")
-    docs = open("README.md").read() + "\n" + open("CLAUDE.md").read()
+    docs = "\n".join(open(f).read() for f in ("README.md", "ADVANCED.md", "CLAUDE.md"))
     system = SYSTEM + "\n\nThe following project documentation is background; refer to it when it matters.\n\n" + docs
     prompt = chat(system, "Which part of this documentation matters most for decode speed, and why?")
     ans = answer(a.model, prompt, 64)
