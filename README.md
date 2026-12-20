@@ -44,6 +44,11 @@ serving gemma-4-31B-it-q4k on http://127.0.0.1:8080/v1 (OpenAI-compatible; conte
 [chat] prompt 3067 tok (2976 cached, 91 computed in 0.22s, 414 tok/s) | gen 78 tok 24.90 tok/s | stop | ctx 3145/32768   ← your next message
 ```
 
+<p align="center">
+  <img src="assets/dashboard.png" width="900" alt="metal-g4 serve --dashboard during a roleplay session: 27 tok/s decode, a throughput chart, cache and memory gauges, recent requests including swipes">
+  <br><sub><code>serve --dashboard</code> during a roleplay session: three replies and two swipes, each swipe reusing all but one token</sub>
+</p>
+
 ## 🎭 Why roleplay
 
 Roleplay is the hardest everyday workload for a local model. The prompt is huge: character card,

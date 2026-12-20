@@ -142,6 +142,21 @@ std::string dur(double s) {
 }
 std::string rate_str(double r) { return r >= 99.95 ? strf("%.0f", r) : strf("%.1f", r); }
 
+// "a · b · c" cut to w columns at an item boundary, with " …" when something was dropped.
+std::string fit_items(const std::string& s, int w) {
+  if (vis(s) <= w) return s;
+  std::string out;
+  for (size_t at = 0; at < s.size();) {
+    size_t end = s.find(" · ", at);
+    if (end == std::string::npos) end = s.size();
+    const std::string next = (out.empty() ? "" : out + " · ") + s.substr(at, end - at);
+    if (vis(next) + 2 > w) break;
+    out = next;
+    at = end + std::string(" · ").size();
+  }
+  return out + " …";
+}
+
 // ---- widgets ----
 // Gauge: gradient fill with 1/8-cell resolution on a dark track.
 std::string bar(double frac, int w) {
@@ -439,13 +454,14 @@ std::vector<std::string> render(ServeStats& live, int W, int H) {
         gauge("context", (double)ctx_used / std::max(ctx_max, 1), muted(num(ctx_used) + " / " + num(ctx_max))),
         gauge("cache", hit, muted("of prompt tokens reused")),
         gauge("SSD", disk_max ? (double)disk_used / disk_max : 0,
-              disk_max ? muted(term::bytes((double)disk_used) + " / " + term::bytes((double)disk_max) +
-                               strf(" · %d chat%s", saved_states, saved_states == 1 ? "" : "s") +
-                               (last_save > 0 ? " · " + dur(now - last_save) + " ago" : ""))
+              disk_max ? muted(fit_items(term::bytes((double)disk_used) + " / " + term::bytes((double)disk_max) +
+                                             strf(" · %d chat%s", saved_states, saved_states == 1 ? "" : "s") +
+                                             (last_save > 0 ? " · saved " + dur(now - last_save) + " ago" : ""),
+                                         in - 8 - gw - 6))
                        : muted("disk cache off")),
         gauge("GPU", gpu_budget > 0 ? gpu_used / gpu_budget : 0,
               muted(term::bytes(gpu_used) + " / " + term::bytes(gpu_budget))),
-        pad(muted("sampler"), 8) + faint(sampler),
+        pad(muted("sampler"), 8) + faint(fit_items(sampler, in - 8)),
     };
 
     double pre_t = 0, gen_t = 0;
