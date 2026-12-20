@@ -318,7 +318,8 @@ q4k → q5 → q6, embed q6 → q8): +3% (0.53 GB) mostly upgrades `o` and late-
   `DOM.setFileInputFiles` for images.
 - `src/server/dashboard.*`, `stats.h` — `metal-g4 serve --dashboard`: the server updates `ServeStats`
   (queue, prefill progress via the prefill cancel callback, every token, finish, SSD saves);
-  a render thread draws it 4×/s on the alternate screen; `log_info` is redirected into its log
+  a render thread draws it 8×/s on the alternate screen (orange / black theme on a black background;
+  24-bit color if `COLORTERM` / `TERM_PROGRAM` says so, else xterm-256 with hand-picked palette indices); `log_info` is redirected into its log
   panel (`set_log_sink`). Test without a TTY via Python `pty.fork` (frames > pty buffer: read the
   last complete `ESC[H` … `ESC[J` frame).
 - `tools/` — reference.py, check_chat_template.py, compare_logits.py, hf_layer_check.py, hf_vision_check.py,
