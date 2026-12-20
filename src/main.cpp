@@ -22,7 +22,9 @@
 #include "model/format.h"
 #include "model/imatrix.h"
 #include "model/vision.h"
+#include "convert/hf.h"
 #include "runtime/engine.h"
+#include "runtime/mtp_cpu.h"
 #include "runtime/prompt_cache.h"
 #include "runtime/sampler.h"
 #include "runtime/vision_tower.h"
@@ -107,6 +109,8 @@ std::vector<std::string> cmd_options(const std::string& cmd) {
                 {"--host", "--port", "--think", "--idle-save", "--unload-after", "--dashboard"}});
   if (cmd == "run") return cat({kEngine, kCache, kSampler, {"-i", "-p", "-f", "-n", "--image", "--raw", "--think"}});
   if (cmd == "bench") return cat({kEngine, kCache, {"--prompt", "--gen"}});
+  if (cmd == "mtp-eval")
+    return cat({kEngine, kSampler, {"-p", "-f", "-n", "--system", "--drafter", "--k", "--draft-cost"}});
   if (cmd == "logits")
     return cat({kEngine, kCache,
                 {"--ids", "-o", "--decode", "--all", "--from", "--warm", "--reply", "--via-disk", "--image"}});
@@ -235,6 +239,12 @@ const CmdHelp kCmds[] = {
      "metal-g4 quant-eval ORG/REPO --imatrix STATS.g4im [--layers 0,15,30,45,59] [--rows 512]"},
     {"bench", "Development", "prefill and decode speed",
      "metal-g4 bench -m MODEL [--prompt 512] [--gen 128] [engine options]"},
+    {"mtp-eval", "Development", "measure MTP drafter acceptance (prototype)",
+     "metal-g4 mtp-eval -m MODEL (-p TEXT | -f PROMPTS) [--drafter NeuR0mancR/Scotoma-2-31B-MTP] [--k 4]\n"
+     "          [-n 256] [--system TEXT] [--draft-cost 0.03] [sampler options]\n\n"
+     "Generates as usual and runs a Gemma 4 assistant drafter (CPU, fp32) teacher-forced on the reply;\n"
+     "prints per-depth acceptance and the projected speculative-decoding speedup.\n"
+     "-f: one user message per line (\\n = newline)."},
     {"logits", "Development", "dump logits for validation",
      "metal-g4 logits -m MODEL --ids \"2 105 ...\" -o OUT [--decode | --all] [--from K]\n"
      "          [--warm IDS [--reply IDS] [--via-disk]]   (prompt-cache checks)\n"
@@ -731,6 +741,198 @@ int cmd_bench(const Args& a) {
   printf("prefill %d tok: %.2fs  %.1f tok/s\n", np, tp, np / tp);
   printf("decode  %d tok: %.2fs  %.2f tok/s  (%.2f ms/tok wall, %.2f ms/tok GPU)\n", ng, tg, ng / tg,
          1000 * tg / ng, 1000 * gpu / ng);
+  return 0;
+}
+
+// ---- mtp-eval: how many tokens would a Gemma 4 assistant (MTP) drafter get accepted? ----------
+// Generates with the target as usual; K steps later, runs the drafter chain (CPU, fp32) from each
+// position teacher-forced on the tokens the target actually produced, and compares its
+// distributions with the target's (both after the same sampler transforms, XTC excluded).
+
+using SparseDist = std::vector<std::pair<int, float>>;  // (token, prob), sorted by token
+
+// The distribution Sampler::sample draws from (top-k -> top-p -> min-p on adjusted logits).
+SparseDist sampler_dist(const float* l, int V, const SamplerOptions& o) {
+  int am = 0;
+  for (int i = 1; i < V; ++i)
+    if (l[i] > l[am]) am = i;
+  if (o.temperature <= 0.0f) return {{am, 1.0f}};
+  const float T = o.temperature, mx = l[am];
+  std::vector<int> idx;
+  for (int i = 0; i < V; ++i)
+    if (l[i] >= mx - 20.0f * T) idx.push_back(i);
+  std::sort(idx.begin(), idx.end(), [&](int a, int b) { return l[a] > l[b]; });
+  if (o.top_k > 0 && (int)idx.size() > o.top_k) idx.resize(o.top_k);
+  std::vector<double> p(idx.size());
+  double sum = 0;
+  for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((l[idx[i]] - mx) / T));
+  size_t keep = 0;
+  double cum = 0, tot = 0;
+  for (size_t i = 0; i < idx.size(); ++i) {
+    if (o.min_p > 0.0f && i > 0 && p[i] < o.min_p * p[0]) break;
+    tot += p[i];
+    keep = i + 1;
+    if (o.top_p < 1.0f && (cum += p[i] / sum) >= o.top_p) break;
+  }
+  SparseDist d;
+  for (size_t i = 0; i < keep; ++i) d.push_back({idx[i], (float)(p[i] / tot)});
+  std::sort(d.begin(), d.end());
+  return d;
+}
+
+double overlap(const SparseDist& p, const SparseDist& q) {  // sum_i min(p_i, q_i)
+  double s = 0;
+  for (size_t i = 0, j = 0; i < p.size() && j < q.size();) {
+    if (p[i].first < q[j].first) ++i;
+    else if (p[i].first > q[j].first) ++j;
+    else s += std::min(p[i++].second, q[j++].second);
+  }
+  return s;
+}
+
+double prob_of(const SparseDist& p, int id) {
+  auto it = std::lower_bound(p.begin(), p.end(), std::make_pair(id, -1.0f));
+  return it != p.end() && it->first == id ? it->second : 0.0;
+}
+
+int cmd_mtp_eval(const Args& a) {
+  const int K = a.geti("--k", 4), max_new = a.geti("-n", 256);
+  G4_CHECK(K >= 1 && K <= 7, "--k must be 1..7");
+  const double d_cost = std::stod(a.get("--draft-cost", "0.03"));
+  std::vector<std::string> prompts;
+  if (a.flag("-p")) prompts.push_back(a.get("-p"));
+  if (a.flag("-f")) {
+    std::ifstream in(a.get("-f"));
+    G4_CHECK(in.good(), "cannot read %s", a.get("-f").c_str());
+    for (std::string line; std::getline(in, line);) {
+      if (line.empty()) continue;
+      for (size_t i; (i = line.find("\\n")) != std::string::npos;) line.replace(i, 2, "\n");
+      prompts.push_back(line);
+    }
+  }
+  G4_CHECK(!prompts.empty(), "give prompts with -p TEXT or -f FILE (one user message per line, \\n = newline)");
+  std::string system = a.get("--system", "");
+  for (size_t i; (i = system.find("\\n")) != std::string::npos;) system.replace(i, 2, "\n");
+
+  const std::string ddir = hf_resolve(a.get("--drafter", "NeuR0mancR/Scotoma-2-31B-MTP"));
+  MtpDrafter dr(ddir);
+  Engine eng(engine_opts(a));
+  const ModelConfig& c = eng.config();
+  G4_CHECK(dr.vocab() == c.vocab && dr.backbone() == c.hidden, "drafter does not match the model (vocab %d, hidden %d)",
+           dr.vocab(), dr.backbone());
+  Sampler smp = Sampler::from_tokenizer(eng.tokenizer(), c.vocab);
+  const SamplerOptions so = sampler_opts(a);
+  smp.reset(so);
+  const int V = c.vocab, H = c.hidden;
+
+  // Verification cost c(T) = GPU time of a T-token forward relative to T = 1, 512 tokens deep.
+  std::vector<double> cost(K + 2, 0.0);
+  {
+    std::vector<int> ids(512);
+    for (int i = 0; i < 512; ++i) ids[i] = 1000 + (i * 7919) % 200000;
+    ids[0] = c.bos_id;
+    eng.forward(ids.data(), 512, false);
+    std::vector<int> t(K + 1, 1000);
+    for (int T = 1; T <= K + 1; ++T) {
+      double best = 1e9;
+      for (int r = 0; r < 6; ++r) {
+        eng.forward(t.data(), T, true);
+        if (r > 0) best = std::min(best, eng.last_gpu_time());
+        eng.rewind(512);
+      }
+      cost[T] = best;
+    }
+    for (int T = K + 1; T >= 1; --T) cost[T] /= cost[1];
+    eng.rewind(0);
+  }
+
+  long n_bases = 0;
+  std::vector<long> hist_len(K + 1, 0);           // greedy chain: leading matches (argmax q == token)
+  std::vector<double> e_spec(K + 1, 0), e_greedy(K + 1, 0);  // sum over bases of accepted drafts, chain length k
+  std::vector<double> a_spec(K + 1, 0), a_greedy(K + 1, 0);  // mean per-depth acceptance
+  std::vector<float> emb(H), hid(H), hnext(H), dlog(V);
+  double t_draft = 0;
+  long n_draft = 0;
+  install_sigint();
+
+  for (size_t pi = 0; pi < prompts.size() && !g_interrupted; ++pi) {
+    std::string text;
+    if (!system.empty()) text += "<|turn>system\n" + system + "<turn|>\n";
+    text += "<|turn>user\n" + prompts[pi] + "<turn|>\n<|turn>model\n";
+    std::vector<int> all = eng.tokenizer().encode(text);
+    all.insert(all.begin(), c.bos_id);
+    eng.rewind(0);
+    const float* logits = eng.forward(all.data(), (int)all.size(), true);
+    const int p0 = (int)all.size();
+    std::map<int, std::vector<float>> hs;  // hs[n]: target final-norm output of position n - 1
+    std::map<int, SparseDist> pd;           // pd[n]: target distribution for the token at n
+    fprintf(stderr, "\n\x1b[2m[%zu/%zu] %d prompt tokens\x1b[0m\n", pi + 1, prompts.size(), p0);
+    for (int gen = 0; gen < max_new && eng.pos() < eng.max_ctx() - 1 && !g_interrupted; ++gen) {
+      const int n = eng.pos();
+      const float* hv = eng.draft_view().hidden;
+      hs[n].assign(hv, hv + H);
+      pd[n] = sampler_dist(smp.adjusted_logits(logits, all.data(), n), V, so);
+      const int id = smp.sample(logits, all.data(), n);
+      all.push_back(id);
+      if (!eng.tokenizer().is_special(id)) {
+        std::string piece = eng.tokenizer().piece(id);
+        fwrite(piece.data(), 1, piece.size(), stdout);
+        fflush(stdout);
+      }
+      // Base b = n - K: every token and target distribution of its chain is known now, and the KV
+      // cache still holds what the drafter needs (keys < b; the sliding ring keeps the last 1536).
+      const int b = n - K;
+      if (b >= p0) {
+        const Engine::DraftView v = eng.draft_view();
+        double t0 = now_s();
+        memcpy(hid.data(), hs[b].data(), sizeof(float) * H);
+        bool alive = true;
+        int len = 0;
+        double ps = 1, pg = 1;
+        for (int j = 1; j <= K; ++j) {
+          eng.embed_row(all[b + j - 1], emb.data());
+          dr.step(emb.data(), hid.data(), v, b, b, dlog.data(), hnext.data());
+          std::swap(hid, hnext);
+          const SparseDist q = sampler_dist(smp.adjusted_logits(dlog.data(), all.data(), b + j), V, so);
+          int qa = 0;
+          for (int i = 1; i < V; ++i)
+            if (dlog[i] > dlog[qa]) qa = i;
+          if (alive && qa == all[b + j]) ++len;
+          else alive = false;
+          const double as = overlap(pd[b + j], q), ag = prob_of(pd[b + j], qa);
+          a_spec[j] += as, a_greedy[j] += ag;
+          ps *= as, pg *= ag;
+          for (int k = j; k <= K; ++k) e_spec[k] += ps, e_greedy[k] += pg;
+        }
+        t_draft += now_s() - t0;
+        n_draft += K;
+        hist_len[len]++;
+        n_bases++;
+        hs.erase(b), pd.erase(b);
+      }
+      if (is_eos(c, id)) break;
+      logits = eng.forward(&id, 1);
+    }
+    fprintf(stderr, "\n");
+  }
+  G4_CHECK(n_bases > 0, "nothing measured (replies shorter than --k?)");
+
+  const double nb = (double)n_bases;
+  printf("\n\nmtp-eval: %ld positions, k = %d, temp %.2f, top-k %d, top-p %.2f, min-p %.2f, dry %.2f\n", n_bases, K,
+         so.temperature, so.top_k, so.top_p, so.min_p, so.dry_multiplier);
+  printf("drafter: %s (CPU fp32, %.1f ms per step)\n\n", ddir.c_str(), 1000 * t_draft / std::max(1L, n_draft));
+  printf("depth  P(accept) sampled draft  P(accept) greedy draft\n");
+  for (int j = 1; j <= K; ++j) printf("  %d          %.3f                  %.3f\n", j, a_spec[j] / nb, a_greedy[j] / nb);
+  printf("\ngreedy chain, leading exact matches:");
+  for (int l = 0; l <= K; ++l) printf("  %d: %.0f%%", l, 100.0 * hist_len[l] / nb);
+  printf("\n\nverify cost c(T) (GPU, vs 1 token):");
+  for (int T = 1; T <= K + 1; ++T) printf("  %d: %.2f", T, cost[T]);
+  printf("\ndraft step cost assumed %.3f of a target step (--draft-cost)\n\n", d_cost);
+  printf("drafts  tokens/step (sampled | greedy draft)  projected speedup (sampled | greedy draft)\n");
+  for (int k = 1; k <= K; ++k) {
+    const double ts = 1 + e_spec[k] / nb, tg = 1 + e_greedy[k] / nb, step = cost[k + 1] + k * d_cost;
+    printf("  %d       %.2f | %.2f                         %.2fx | %.2fx\n", k, ts, tg, ts / step, tg / step);
+  }
   return 0;
 }
 
@@ -1323,6 +1525,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (cmd == "bench") return cmd_bench(a);
+    if (cmd == "mtp-eval") return cmd_mtp_eval(a);
     if (cmd == "info") return cmd_info(a);
     if (cmd == "models") return cmd_models(a);
     if (cmd == "rm") return cmd_rm(a);

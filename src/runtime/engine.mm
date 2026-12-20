@@ -928,6 +928,39 @@ int Engine::window() const { return impl_->hdr.cfg.swa_window; }
 uint64_t Engine::model_key() const { return impl_->model_key; }
 const std::vector<int>& Engine::cached_tokens() const { return impl_->hist; }
 
+Engine::DraftView Engine::draft_view() const {
+  const Impl& I = *impl_;
+  const ModelConfig& c = I.hdr.cfg;
+  int ls = -1, lf = -1;
+  for (int l = 0; l < c.n_layers; ++l) (c.is_full(l) ? lf : ls) = l;
+  auto kv = [&](const Layer& L, id<MTLBuffer> b) {
+    const uint8_t* base = (const uint8_t*)b.contents;
+    return DraftKv{base + L.k_data, base + L.k_scale, base + L.v_data, base + L.v_scale, L.kvh, L.hd, (int)L.cap};
+  };
+  const Layer& F = I.layers[lf];
+  DraftView v{};
+  v.hidden = (const float*)I.xn.contents + (size_t)(std::max(I.last_T, 1) - 1) * c.hidden;
+  v.swa = kv(I.layers[ls], I.kv_swa);
+  v.full = kv(F, I.kv_full);
+  v.full_k_norm = (const float*)((const uint8_t*)F.k_norm.buf.contents + F.k_norm.off);
+  v.q8 = I.opt.kv == KvType::Q8;
+  v.swa_lo = I.swa_lo;
+  return v;
+}
+
+void Engine::embed_row(int id, float* out) const {
+  const Impl& I = *impl_;
+  const QW& e = I.embed;
+  const QuantSpec& sp = e.spec;
+  const auto* q = (const uint8_t*)e.q.buf.contents + e.q.off + (uint64_t)id * sp.q_bytes(1, e.cols);
+  const auto* s = (const uint16_t*)((const uint8_t*)e.s.buf.contents + e.s.off + (uint64_t)id * sp.s_bytes(1, e.cols));
+  const uint16_t* b =
+      sp.sym ? nullptr
+             : (const uint16_t*)((const uint8_t*)e.b.buf.contents + e.b.off + (uint64_t)id * sp.b_bytes(1, e.cols));
+  dequantize_row(q, s, b, e.cols, sp, out);
+  for (int i = 0; i < e.cols; ++i) out[i] *= I.hdr.cfg.embed_scale;
+}
+
 void Engine::Impl::after_forward(const int* toks, int n) {
   hist.insert(hist.end(), toks, toks + n);
   pos += n;

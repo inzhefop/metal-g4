@@ -420,6 +420,14 @@ Speculative decoding (measured 2026-12-04, not implemented):
   positions) a ≥ 3-token n-gram match exists at 10% of positions, ≥ 1 at 76%; expected accepted
   tokens per step ≤ 1.30 even with free verification, ≤ 1.05× speedup at the costs above (greedy
   and temperature 1 + min-p alike). Not worth it without a draft model sharing the tokenizer.
+- MTP drafter (2026-12-20, `metal-g4 mtp-eval`, prototype: `runtime/mtp_cpu.*` runs a Gemma 4 assistant
+  drafter on the CPU in fp32, teacher-forced on the target's own reply, reading the engine's KV via
+  `Engine::draft_view`). NeuR0mancR/Scotoma-2-31B-MTP on the finetune q4k, 6 RP prompts × 300 tokens,
+  ~1.5K positions: per-depth acceptance 0.67 / 0.60 / 0.56 / 0.53 / 0.51 (greedy; temp 1 + min-p 0.05
+  + DRY 0.8 with sampled drafts is the same: 0.68 / 0.60 / 0.56), i.e. 1.67 / 2.07 / 2.30 tokens per
+  verify step with 1 / 2 / 3 drafts. With today's verify cost (c(2..4) = 1.36 / 1.79 / 2.25) the best
+  is 1 draft ≈ 1.2× (2 drafts 1.12×, 3+ slower); a verify that costs ~1.1× at T ≤ 4 would give ~1.9×
+  at 3 drafts. So the multi-token matvec (see above), not the drafter, is what limits it.
 - SLC prefetch of the next matrix's weights during the current matvec hurts (the streaming matvec
   evicts the prefetched lines; L2 ≈ 8 MB / 1.96 TB/s, SLC ≈ 48 MB / 0.96 TB/s, DRAM 577 GB/s).
   A realistic serial matvec chain reaches 530 GB/s (92% of DRAM).

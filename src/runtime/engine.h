@@ -127,6 +127,26 @@ class Engine {
   const float* forward_all(const int* tokens, int n);
   int chunk() const;
 
+  // ---- MTP drafting (prototype, metal-g4 mtp-eval) ----
+  // Read-only views of the state a Gemma 4 assistant drafter uses, valid until the next forward():
+  // the final-norm output of the last forwarded token, and the K/V of the last sliding and the
+  // last full layer ([head][slot][dim], slot = pos % cap; Q8: int8 + fp16 scale per 32 values,
+  // F16: fp16; full layers cache only V, K = rope(V * k_norm)).
+  struct DraftKv {
+    const uint8_t *k_data, *k_scale, *v_data, *v_scale;
+    int kvh, hd, cap;
+  };
+  struct DraftView {
+    const float* hidden;  // [hidden]
+    DraftKv swa, full;
+    const float* full_k_norm;  // [full head_dim]
+    bool q8;
+    int swa_lo;  // first position whose sliding K/V is still in the ring
+  };
+  DraftView draft_view() const;
+  // Dequantized embedding row of token id, times the embedding scale (what the first layer sees).
+  void embed_row(int id, float* out) const;
+
   // GPU execution time of the most recent forward() (sum over its command buffers), seconds.
   double last_gpu_time() const;
 
