@@ -161,15 +161,17 @@ kernel void qkv_prep(device float* qkv [[buffer(0)]],
                      device uchar* v_data [[buffer(6)]],
                      device half* v_scale [[buffer(7)]],
                      constant AttnParams& p [[buffer(8)]],
+                     const device TreeInfo& tr [[buffer(9)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
-  qkv_prep_one<KVT, C>(qkv, q_norm_w, k_norm_w, k_data, k_scale, v_data, v_scale, p, tg.x, tg.y, lane);
+  qkv_prep_one<KVT, C>(qkv, q_norm_w, k_norm_w, k_data, k_scale, v_data, v_scale, p, tg.x, tg.y, lane,
+                       p.tree ? tr.tpos[tg.y] : p.pos0 + tg.y);
 }
 
 #define PREP_INST(KVT, C, TAG)                                                                      \
   template [[host_name("qkv_prep_" TAG)]] kernel void qkv_prep<KVT, C>(                           \
       device float*, const device float*, const device float*, device uchar*, device half*,         \
-      device uchar*, device half*, constant AttnParams&, uint2, uint);
+      device uchar*, device half*, constant AttnParams&, const device TreeInfo&, uint2, uint);
 PREP_INST(G4_KV_Q8, 4, "q8_hd256")
 PREP_INST(G4_KV_Q8, 8, "q8_hd512")
 PREP_INST(G4_KV_F16, 4, "f16_hd256")

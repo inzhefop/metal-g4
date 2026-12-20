@@ -65,6 +65,10 @@ cmake -S . -B build && cmake --build build -j 12        # builds metal-g4, metal
       # [--temp --top-k --top-p --min-p --rep-pen]: sampler defaults for parameters a request omits
       # OpenAI-compatible API (+ the same --ctx/--kv/--cache-* flags); any client: URL http://127.0.0.1:8080/v1,
       # context size ≤ --ctx
+      # run/serve: --drafter REPO|DIR [--spec-nodes 15] [--no-spec]: speculative decoding (runtime/spec.h);
+      # run -i: /spec toggles it
+./build/metal-g4 spec-check -m <model.g4m> --drafter REPO|DIR --ids "..." --kv f16  # tree verify / accept /
+      # GPU drafter vs plain paths + CPU drafter (expect KL ≤ ~3e-4 for the tree, ≤ ~0.03 for the q4 drafter)
 ./build/metal-g4 chat-template --messages msgs.json [--think]    # debug: print the Gemma 4 rendering
 ./build/metal-g4 bench -m <model.g4m> [--prompt 512] [--gen 128] # prints wall and GPU ms/token
       # [--verify 16]: GPU time of 1..N-token forwards at depth --prompt (verification cost)
@@ -294,6 +298,14 @@ q4k → q5 → q6, embed q6 → q8): +3% (0.53 GB) mostly upgrades `o` and late-
   prefill GEMM on tensor ops (bf16 activations read from device × fp16-dequantized weight tile in
   threadgroup memory → fp32), `qmm.metal` fp32 fallback GEMM (`G4_NO_MPP`), `norm.metal`
   embed/rmsnorm/add_norm/qkv_prep/geglu/softcap/to_bf16, `attn.metal` attention + split-K reduce.
+- Speculative decoding (`--drafter`): `runtime/spec.*` `Decoder` (run's `generate`, the server loop;
+  `next()` / `finish(keep_last)` replace sample + forward) drafts a static rank tree (`kTreePaths`,
+  fitted with `mtp-eval --k 7`) level by level with `Engine::draft` (Gemma 4 assistant on the GPU:
+  `load_drafter` quantises it to q4a_g64 at init, `encode_draft` runs it on the target's kernels
+  and reads the target's last sliding / full layer K/V), verifies it with `Engine::verify_tree`
+  (tree mode: `AttnParams::tree` + `TreeInfo` — per-node RoPE position and ancestor mask in `attn` /
+  `qkv_prep`) and walks it with the normal sampler (lossless; greedy output identical), then
+  `accept_tree` moves the path's K/V into place on the CPU. Falls back to plain steps near --ctx.
 - `src/runtime/prompt_cache.*` — `PromptCache`: chooses memory vs. disk reuse per prompt, decides
   when to save (switching conversations, `save()` on exit / idle — never per token), append vs.
   replace vs. new entry, LRU eviction under `--cache-size` (budget covers all models under the dir),
@@ -412,7 +424,7 @@ unchanged). Two keys per lane in the score phase (halving q loads from threadgro
 slower (32K: 604 vs 506 µs).
 `qmv_ks_*` (K split across simdgroups) is used for outputs ≤ 8192 rows (`o`, `down`).
 
-Speculative decoding (measured 2026-12-04, not implemented):
+Speculative decoding (measured 2026-12-04; implemented 2026-12-20 with the MTP drafter, see below):
 - Verification cost: a forward of T tokens through `qmv` (one grid row per token) costs 1.35× /
   2.2× / 4.3× a single token at T = 2 / 4 / 8. Multi-token matvecs tried: unpack once per token
   with shared x (T=4: 2.0×), weights pre-unpacked to half2 or floats (worse: spills), simdgroup
@@ -452,6 +464,14 @@ Speculative decoding (measured 2026-12-04, not implemented):
   instead of 8–16 KB reduction buffer. The cooperative-tensor layout is implementation defined:
   `Engine::Impl::tc_layout_ok` checks it at load. With the MTP numbers above this projects only
   ~1.15× for a chain of drafts; the 16-column floor makes a 16-node draft tree as cheap as a chain.
+- Implemented (2026-12-20, `--drafter`, see the code map): tree of 15 drafts from the rank paths
+  above, q4 drafter (q4 vs q8: 3.19 vs 3.12 tokens per step on 6 RP prompts, drafting 8.6 vs 11.4 ms
+  per step), verify ~74 ms (2.07× a decode step) at short context. Measured (lunelight q4k +
+  Scotoma drafter, full power): RP temp 1 + min-p 0.05 + DRY 0.8: 26–27 → 33–35 tok/s (2.9–3.3 tokens
+  per step); greedy prose 27.5 → 44.4 tok/s (3.6 per step), output byte-identical; 4.7K-token
+  prompt, throttled machine: 20 → 22–24 tok/s. Drafting = 5 drafter passes (one per tree level,
+  each a command buffer + CPU top-k over penalty-adjusted logits). Ideas not tried: GPU top-k to
+  chain the drafter passes in one command buffer, trees fitted per sampler setting.
 - Fixed with it: `attn` / `attn2` computed the split end as `min(hi_end, s0 + split_len)` in 32 bits
   with `split_len = ~0u` for unsplit chunks, which wrapped once the sliding window started
   (`lo_start > 0`): 2..8-token chunks past 1,024 tokens of context had sliding layers attend to
@@ -513,6 +533,11 @@ Speculative decoding (measured 2026-12-04, not implemented):
   pos + 1) while the GPU runs the current one and reuses it if the next call is at that position.
   So `encode_chunk` for T = 1 may depend only on `pos` and fixed options — anything else it reads
   must come from GPU buffers at run time (the token id is written to `tokens` just before commit).
+- Tree verification (`verify_tree`) writes the tree's K/V at chunk slots pos..pos+n-1 without
+  committing; `accept_tree` must follow (it moves the path to pos..pos+len-1, sets `last_T` so that
+  xn row `path[len-1]` is the drafter's next hidden state, and raises `swa_lo` as if n tokens were
+  forwarded — the ring slots up to pos+n-1 were overwritten). The `Decoder` keeps the cache equal
+  to its context minus the last returned token; `finish` rewinds accepted-but-unreturned drafts.
 - Image runs are computed whole: every cache cut (reusable_prefix, checkpoint, disk `usable`,
   shift_reusable, rewind) goes through `Engine::image_boundary`, and anything that feeds a prompt in
   steps uses `Engine::chunk_len` (never `chunk()` slices). Text-only behaviour is unchanged by both.

@@ -153,7 +153,7 @@ kernel void qmv_prep(const device uchar* W [[buffer(0)]],
   qmv_impl<BITS, GROUP, SYM, 0, 4, 4, false>(W, S, Bz, x, qkv, p, tg, sg, lane, nullptr);
   const uint slot = tg.x * ROWS_TG / HD;
   if (!last_tg(counter + slot, HD / ROWS_TG, tid, &flag)) return;
-  if (sg == 0) qkv_prep_one<KVT, C>(qkv, q_norm_w, k_norm_w, k_data, k_scale, v_data, v_scale, ap, slot, 0, lane);
+  if (sg == 0) qkv_prep_one<KVT, C>(qkv, q_norm_w, k_norm_w, k_data, k_scale, v_data, v_scale, ap, slot, 0, lane, ap.pos0);
 }
 
 #define QMV_INST_K(B, G, SY, M, KS, NAME)                                                            \

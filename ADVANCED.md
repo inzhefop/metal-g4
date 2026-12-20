@@ -11,6 +11,7 @@ prompt cache, images, quantization, memory, performance, internals and developme
 - [Samplers](#samplers)
 - [Prompt cache](#prompt-cache)
 - [Images](#images)
+- [Speculative decoding](#speculative-decoding)
 - [Choosing a quantization](#choosing-a-quantization)
 - [Memory use](#memory-use)
 - [Performance](#performance)
@@ -113,6 +114,9 @@ Stop with Ctrl-C or SIGTERM. The running request is cancelled and the chat is sa
 | `--no-checkpoint` | — | drop the sliding-window checkpoint (saves ~0.67 GB of GPU memory, but regenerates after long replies reprocess the prompt) |
 | `--vision [FILE]` | off | image input: load the vision tower (see [Images](#images)) |
 | `--image-tokens N` | 280 | tokens per image: 70, 140, 280, 560 or 1120. More tokens show more detail but cost context and time. |
+| `--drafter REPO\|DIR` | off | `run` / `serve`: speculative decoding with a Gemma 4 assistant drafter (see [Speculative decoding](#speculative-decoding)) |
+| `--spec-nodes N` | 15 | draft tokens per step, 1–15 |
+| `--no-spec` | — | turn speculative decoding off again (e.g. over a `--drafter` in `defaults.conf`) |
 | `--verbose` | — | list every GPU allocation and the weight-read speed at start |
 
 ### Other commands
@@ -130,6 +134,8 @@ metal-g4 tokenize -m <model> "text"              # token ids (or --tokenizer tok
 metal-g4 chat-template --messages msgs.json [--think] # print the Gemma 4 rendering of an OpenAI messages array
 metal-g4 logits -m <model> --ids "2 105 ..." -o out.bin [--decode | --all] # dump logits (validation)
 metal-g4 ppl -m <model> -f text.txt              # perplexity (only meaningful for base models)
+metal-g4 spec-check -m <model> --drafter <repo> --ids "..." --kv f16 # speculative decoding vs plain paths
+metal-g4 mtp-eval -m <model> -f prompts.txt [--drafter <repo>] [--k 7] # drafter acceptance, best draft trees
 ```
 
 ## HTTP API
@@ -318,6 +324,37 @@ Images are resized to fit the token budget (aspect ratio kept); `--image-tokens 
 detail (small text, far-away objects) at four times the context and ~1.5 s per image. The prompt
 cache treats images like text: regenerates, follow-up messages and saved chats don't encode them again.
 
+## Speculative decoding
+
+Gemma 4 has small companion "assistant" models (model type `gemma4_assistant`, ~0.5B parameters)
+trained to guess the next few tokens from the big model's hidden state. `--drafter` loads one
+(an HF repo id or a local folder; downloaded into `cache/hf/` like models, quantized to 4 bits at
+startup, +0.3 GB of GPU memory, +0.4 s load time) and generation then works in steps:
+
+1. The drafter proposes a **tree** of candidates: its best guess for each of the next five
+   tokens, plus second and third choices near the root (15 tokens by default, `--spec-nodes`).
+2. The model computes all 16 positions (the current token + the tree) in **one pass** that costs
+   about twice a normal token: on Apple GPUs the matrix units do 16 tokens for the price of 2.
+3. Your sampler draws the next token from the model's own probabilities at each node, exactly as
+   without a drafter. While the drawn token is one the drafter proposed, it moves on to that node
+   and draws again; the first token it didn't foresee ends the step.
+
+Every token therefore comes from the same distribution as without speculation (same sampler,
+same penalties), so quality is unchanged; with `--temp 0` the text is identical. What changes is
+how many tokens one step yields: measured with a 31B roleplay finetune and a community drafter
+for it, ~3 tokens per step at temperature 1 + min-p + DRY (~3.1–3.6 greedy):
+
+| | plain | speculative |
+|---|---|---|
+| roleplay, temp 1, short context | 26–27 tok/s | 33–35 tok/s |
+| greedy prose, short context | 27.5 tok/s | 44 tok/s |
+| summary at 4.7K context, temp 1 | 20 tok/s | 22–24 tok/s |
+
+The gain shrinks at long context (attention over the cache grows with each of the 16 positions)
+and with text the drafter predicts poorly. The drafter must match the model's architecture (31B:
+hidden size 5376); one trained on the model you run (or its base) predicts it best.
+`run` and `serve` print tokens per step; `run -i` toggles it with `/spec`.
+
 ## Choosing a quantization
 
 Quality is measured as KL divergence from the q8 model on answers the model wrote itself (lower is
@@ -422,7 +459,8 @@ default 32K context:
 | **Total** | **~20.7 GB** of the 45.1 GB GPU budget |
 
 A 64K context (`--ctx 65536`) adds about 0.7 GB. `--vision` adds ~0.73 GB at the default 280
-tokens per image (0.67 GB of weights; its scratch shares the text model's buffers), ~1 GB at 1120. The prompt cache's only host-side buffer is a
+tokens per image (0.67 GB of weights; its scratch shares the text model's buffers), ~1 GB at 1120.
+`--drafter` adds ~0.3 GB (4-bit weights + 16 rows of activations and logits). The prompt cache's only host-side buffer is a
 32 MB staging buffer, created on the first save or load.
 
 ## Performance

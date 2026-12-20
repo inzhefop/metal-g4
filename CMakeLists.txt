@@ -58,6 +58,7 @@ add_library(g4core STATIC
   src/runtime/vision_tower.mm
   src/runtime/prompt_cache.cpp
   src/runtime/mtp_cpu.cpp
+  src/runtime/spec.cpp
   src/server/chat_template.cpp
   src/server/http.cpp
   src/server/server.cpp

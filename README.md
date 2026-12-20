@@ -71,6 +71,10 @@ And underneath:
 
 - ⚡ **~25 tok/s** generation at short context, ~21 at 30K, close to what the memory bandwidth
   allows for a 31B model. Prompt processing runs at 415–730 tok/s on the M5's tensor units.
+- ⏩ **Speculative decoding** (optional, `--drafter`): a small Gemma 4 assistant ("MTP") model
+  drafts a tree of up to 15 next tokens, the big model checks them all in one pass. Same output
+  distribution, ~1.25–1.3× faster roleplay at temperature 1, ~1.6× greedy, +0.3 GB.
+  [Details](ADVANCED.md#speculative-decoding).
 - 🧠 **4-bit quantization that keeps the voice.** Calibrate on *your own* RP chats, and the
   converter puts the rounding error where your kind of text doesn't notice it. Together with the
   `q4k` format and a small bit budget for the most sensitive layers, this cut a finetune's

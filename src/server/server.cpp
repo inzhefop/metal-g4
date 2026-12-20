@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "runtime/sampler.h"
+#include "runtime/spec.h"
 #include "runtime/vision_tower.h"
 #include "server/chat_template.h"
 #include "server/dashboard.h"
@@ -110,6 +111,7 @@ struct GenResult {
   int completion_tokens = 0;
   PrefillInfo pi;
   double t_prefill = 0, t_gen = 0;
+  int spec_steps = 0, spec_tokens = 0;  // speculative decoding: verify steps, tokens they produced
 };
 
 // Splits generated text into content / reasoning and holds back what may still change: incomplete
@@ -591,11 +593,12 @@ class Server {
     }
     record(g, r);
     if (o_.verbose)
-      log_info("%s prompt %zu tok (%d cached%s, %d computed in %.2fs, %.0f tok/s) | gen %d tok %.2f tok/s | %s | ctx %d/%d",
+      log_info("%s prompt %zu tok (%d cached%s, %d computed in %.2fs, %.0f tok/s) | gen %d tok %.2f tok/s%s | %s | ctx %d/%d",
                term::accent(stderr, g.chat ? "[chat]" : "[text]").c_str(), g.prompt.size(), r.pi.reused,
                r.pi.from_disk ? " from disk" : r.pi.shifted ? strf(" after shifting out %d", r.pi.shifted).c_str() : "",
                r.pi.computed, r.t_prefill, r.pi.computed / std::max(r.t_prefill - r.pi.t_disk, 1e-9),
                r.completion_tokens, r.completion_tokens / std::max(r.t_gen, 1e-9),
+               r.spec_steps ? strf(" (%.2f per step)", (double)r.spec_tokens / r.spec_steps).c_str() : "",
                (r.finish == "cancelled" ? term::warn(stderr, r.finish) : term::dim(stderr, r.finish)).c_str(), eng_->pos(),
                eng_->max_ctx());
     if (r.finish == "cancelled") return;
@@ -671,21 +674,26 @@ class Server {
     bool thinking = false;
     std::string c, rs;
     const double t1 = now_s();
+    Decoder dec(*eng_, *smp_, o_.spec_nodes);
+    dec.begin(logits);
+    bool keep_last = false;  // whether the cache keeps the last token (not EOS / a stop string)
     while (true) {
       if (g.max_tokens >= 0 && r.completion_tokens >= g.max_tokens) {
         r.finish = "length";
+        keep_last = true;
         break;
       }
-      if (eng_->pos() >= eng_->max_ctx()) {
+      if (dec.ctx_len() >= eng_->max_ctx()) {
+        keep_last = true;
         r.finish = "length";
         break;
       }
       if (cancelled()) {
         r.finish = "cancelled";
+        keep_last = true;
         break;
       }
-      const std::vector<int>& ctx = eng_->cached_tokens();
-      const int id = smp_->sample(logits, ctx.data(), (int)ctx.size());
+      const int id = dec.next();
       bool eos = id == turn_open_;
       for (int e : eng_->config().eos_ids) eos |= id == e;
       if (eos) {
@@ -719,8 +727,10 @@ class Server {
         r.finish = "stop";
         break;
       }
-      logits = eng_->forward(&id, 1);
     }
+    dec.finish(keep_last);
+    r.spec_steps = dec.stats().steps;
+    r.spec_tokens = dec.stats().spec_tokens;
     if (r.finish != "cancelled") {
       ts.finish();
       if (ts.take(&c, &rs)) {

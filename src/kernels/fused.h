@@ -31,9 +31,9 @@ inline bool last_tg(device atomic_uint* counter, uint total, uint tid, threadgro
 template <int KVT, int C>
 inline void qkv_prep_one(device float* qkv, const device float* q_norm_w, const device float* k_norm_w,
                          device uchar* k_data, device half* k_scale, device uchar* v_data, device half* v_scale,
-                         constant AttnParams& p, uint slot_h, uint t, uint lane) {
+                         constant AttnParams& p, uint slot_h, uint t, uint lane, uint rope_pos) {
   const uint hd = p.head_dim, half_d = hd / 2;
-  const uint pos = p.pos0 + t;
+  const uint pos = p.pos0 + t;  // cache slot (rope_pos: RoPE position, differs in tree mode)
   const uint nh = p.n_heads, kvh = p.kv_heads;
   device float* row = qkv + t * p.qkv_stride;
 
@@ -70,7 +70,7 @@ inline void qkv_prep_one(device float* qkv, const device float* q_norm_w, const 
       uint j = e0 + i;
       if (j < p.rope_pairs) {
         float inv_freq = 1.0f / precise::pow(p.rope_theta, (float)(2 * j) / (float)hd);
-        float c, s = precise::sincos((float)pos * inv_freq, c);
+        float c, s = precise::sincos((float)rope_pos * inv_freq, c);
         float a = lo[i], b = hi[i];
         lo[i] = a * c - b * s;
         hi[i] = b * c + a * s;

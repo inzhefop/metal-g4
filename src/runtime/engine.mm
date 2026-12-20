@@ -9,16 +9,20 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <mutex>
 #include <thread>
 
+#include "convert/safetensors.h"
 #include "kernels/shared.h"
 #include "model/format.h"
 #include "runtime/kv_rope.h"
 #include "runtime/metal.h"
 #include "runtime/vision_tower.h"
 #include "util/common.h"
+#include "util/json.h"
 #include "vision/image.h"
 #include "util/term.h"
 
@@ -59,6 +63,30 @@ struct Layer {
   // KV cache: offsets into kv_swa (sliding) or kv_full (full) buffers.
   uint64_t k_data = 0, k_scale = 0, v_data = 0, v_scale = 0;
   uint32_t cap = 0;
+};
+
+// Gemma 4 assistant ("MTP") drafter for speculative decoding (EngineOptions::drafter_path):
+// 4 small decoder layers that attend to the target's K/V of its last sliding / last full layer
+// (q_proj / o_proj only), fed concat(target_embed(token) * embed_scale, hidden) through
+// pre_projection; a tied 262144-row head and post_projection (the next step's hidden). Weights are
+// quantised to q4a_g64 at load (0.25 GB) and run on the target's kernels. Mirrors runtime/mtp_cpu.cpp.
+struct DLayer {
+  bool full = false;
+  int hd = 0, qdim = 0, target = 0;  // target: the target layer whose K/V it reads
+  WRef in_norm, q_norm, post_attn_norm, pre_ffn_norm, post_ffn_norm, scalar;
+  QW q, o, gate_up, down;
+};
+
+struct Drafter {
+  int D = 0, F = 0, B = 0, qmax = 0;
+  id<MTLBuffer> w = nil, small = nil;  // quantised matrices; fp32 norms + scalars
+  QW pre, post, head;
+  WRef norm;
+  std::vector<DLayer> layers;
+  // Activations for up to kTcMaxT rows (bf16 copies in tc_perm order for the tensor-op matvec).
+  id<MTLBuffer> in, in16, x, xn, xn16, q, att, att16, br, h, h16, logits, tree;
+  id<MTLBuffer> hid[2];  // output hidden states of the last two passes ([16][B]); cur = latest
+  int cur = 0;
 };
 
 constexpr int kQmvRowsPerTg = 16;  // R(4) * SG(4) in qmv.metal
@@ -206,13 +234,27 @@ struct Engine::Impl {
   WRef f32(const std::string& name) const { return at(hdr.t(name).off_q); }
   QW make_qw(const std::string& name);
   void encode_matmul(id<MTLComputeCommandEncoder> enc, const QW& w, id<MTLBuffer> xb, uint64_t xoff, int x_stride,
-                     id<MTLBuffer> yb, uint64_t yoff, int y_stride, int T, int mode, id<MTLBuffer> x16 = nil);
+                     id<MTLBuffer> yb, uint64_t yoff, int y_stride, int T, int mode, id<MTLBuffer> x16 = nil,
+                     id<MTLBuffer> h16o = nil);
   void encode_chunk(id<MTLComputeCommandEncoder> enc, int T, bool want_logits, bool all_rows = false);
   // Decode command buffer for the current position, encoded but not committed. forward() keeps
   // the next step's one (next_cb, for position next_pos) ready while the GPU runs the current one.
   id<MTLCommandBuffer> encode_decode();
   id<MTLCommandBuffer> next_cb = nil;
   int next_pos = -1;
+
+  // ---- speculative decoding ----
+  // tree: TreeInfo of the chunk being encoded when tree_mode (verify_tree); every attention / prep
+  // dispatch binds it (unused otherwise). tree_toks: the last verified tree, until accept_tree.
+  id<MTLBuffer> tree = nil;
+  bool tree_mode = false;
+  std::vector<int> tree_toks;
+  std::unique_ptr<Drafter> drafter;
+  void load_drafter(const std::string& dir);
+  QW pack_qw(id<MTLBuffer> buf, uint64_t& cursor, const SafetensorsModel& m, const std::vector<std::string>& names,
+             int rows_each, int cols, bool fill);
+  void qw_pipes(QW& w);
+  void encode_draft(id<MTLComputeCommandEncoder> enc, int n);
 };
 
 QW Engine::Impl::make_qw(const std::string& name) {
@@ -225,7 +267,12 @@ QW Engine::Impl::make_qw(const std::string& name) {
   w.rows = (int)t.rows;
   w.cols = (int)t.cols;
   w.spec = t.spec;
-  std::string tag = spec_tag(t.spec);
+  qw_pipes(w);
+  return w;
+}
+
+void Engine::Impl::qw_pipes(QW& w) {
+  std::string tag = spec_tag(w.spec);
   w.mv = gpu.pipeline("qmv_" + tag);
   w.mv_ks = gpu.pipeline("qmv_ks_" + tag);
   w.mv_geglu = gpu.pipeline("qmv_geglu_" + tag);
@@ -243,7 +290,6 @@ QW Engine::Impl::make_qw(const std::string& name) {
   w.tc_geglu_ks = ks_for(2);
   w.tc_geglu = gpu.pipeline(w.tc_geglu_ks == 2 ? "qmv_tc_geglu_ks2_b_" + tag : "qmv_tc_geglu_b_" + tag);
   w.tc_softcap = gpu.pipeline("qmv_tc_softcap_b_" + tag);
-  return w;
 }
 
 void Engine::Impl::load(const EngineOptions& o) {
@@ -371,6 +417,8 @@ void Engine::Impl::load(const EngineOptions& o) {
   tokens = gpu.alloc("tokens", (uint64_t)C * 4);
   part = gpu.alloc("attn_partials", (uint64_t)c.n_heads * kMaxSplits * (c.full_head_dim + 2) * 4);
   one = gpu.alloc("const_one", 4);
+  tree = gpu.alloc("tree_info", sizeof(TreeInfo));
+  memset(tree.contents, 0, sizeof(TreeInfo));
   if (!opt.vision_path.empty()) {
     img_feat = gpu.alloc("image_soft_tokens", (uint64_t)C * H * 4);
     qlim = gpu.alloc("image_key_limits", (uint64_t)C * 4);
@@ -458,6 +506,7 @@ void Engine::Impl::load(const EngineOptions& o) {
       }
   }
   load_weights();
+  if (!opt.drafter_path.empty()) load_drafter(opt.drafter_path);
   if (!opt.vision_path.empty()) {
     std::map<std::string, id<MTLBuffer>> lent = {
         {"x", x},           {"xn", xn},     {"branch", br},  {"xn_bf16", xn16},       {"attn_bf16", attn16},
@@ -594,7 +643,7 @@ bool Engine::Impl::tc_layout_ok() {
 
 void Engine::Impl::encode_matmul(id<MTLComputeCommandEncoder> enc, const QW& w, id<MTLBuffer> xb, uint64_t xoff,
                                  int x_stride, id<MTLBuffer> yb, uint64_t yoff, int y_stride, int T, int mode,
-                                 id<MTLBuffer> x16) {
+                                 id<MTLBuffer> x16, id<MTLBuffer> h16o) {
   QmvParams p{};
   p.K = (uint32_t)w.cols;
   p.T = (uint32_t)T;
@@ -614,7 +663,7 @@ void Engine::Impl::encode_matmul(id<MTLComputeCommandEncoder> enc, const QW& w, 
     [enc setBuffer:x16 offset:0 atIndex:3];
     [enc setComputePipelineState:mode == 0 ? w.tc : mode == 1 ? w.tc_geglu : w.tc_softcap];
     [enc setBytes:&p length:sizeof p atIndex:5];
-    [enc setBuffer:h16 offset:0 atIndex:6];  // mode 1 writes down's input there
+    [enc setBuffer:(h16o ? h16o : h16) offset:0 atIndex:6];  // mode 1 writes down's input there
     const uint32_t tiles = (p.N + 31) / 32, per_tg = 4 / ks;
     [enc dispatchThreadgroups:MTLSizeMake((tiles + per_tg - 1) / per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     return;
@@ -801,6 +850,7 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
     ap.eps = c.rms_eps;
     ap.qkv_stride = (uint32_t)qkv_stride;
     ap.out_stride = (uint32_t)attn_stride;
+    ap.tree = tree_mode ? 1 : 0;
 
     if (fz) {  // QKV projection; the last threadgroup of each head slot runs its prep
       QmvParams qp{(uint32_t)L.qkv.rows, (uint32_t)L.qkv.cols, 1, H, (uint32_t)qkv_stride, 0.0f};
@@ -836,6 +886,7 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
     [enc setBuffer:kvb offset:L.v_data atIndex:6];
     [enc setBuffer:kvb offset:L.v_scale atIndex:7];
     [enc setBytes:&ap length:sizeof ap atIndex:8];
+    [enc setBuffer:tree offset:0 atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(c.n_heads + L.kvh * (L.full ? 1 : 2), T, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
@@ -843,7 +894,9 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
     // Attention.
     int n_splits = 1;
     if (T == 1 || (!gemm && T <= kTcMaxT)) {  // decode / verification: split K (partials hold T * splits <= kMaxSplits)
-      const int nkeys = L.full ? pos + T : std::min(pos + T, c.swa_window);
+      // Tree mode: a query's keys are up to a window before its position plus <= T chunk keys.
+      const int nkeys = tree_mode ? (L.full ? pos : std::min(pos, c.swa_window)) + T
+                                  : L.full ? pos + T : std::min(pos + T, c.swa_window);
       const int len = split_target > 0 ? split_target : decode_split_len(nkeys);
       n_splits = std::clamp((nkeys + len - 1) / len, 1, kMaxSplits / T);
       ap.split_len = (uint32_t)((nkeys + n_splits - 1) / n_splits);
@@ -874,6 +927,7 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
     [enc setBuffer:attn offset:0 atIndex:7];
     [enc setBuffer:part offset:0 atIndex:8];
     [enc setBytes:&ap length:sizeof ap atIndex:9];
+    [enc setBuffer:tree offset:0 atIndex:10];
     [enc dispatchThreadgroups:MTLSizeMake(L.kvh, grid_y, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     if (n_splits > 1) {
       [enc setComputePipelineState:p_reduce];
@@ -1685,6 +1739,371 @@ const float* Engine::forward_all(const int* toks, int n) {
   }
   I.after_forward(toks, n);
   return (const float*)I.logits_all.contents;
+}
+
+// ---- speculative decoding ----------------------------------------------------------------------
+
+// Quantise rows from the drafter checkpoint (names stacked: e.g. gate then up) into buf at cursor
+// as q4a_g64 (fill = false: only advance the cursor, to size the buffer). q4 vs q8 drafter on 6
+// roleplay prompts: 3.19 vs 3.12 tokens per step (noise), drafting 8.6 vs 11.4 ms per step.
+QW Engine::Impl::pack_qw(id<MTLBuffer> buf, uint64_t& cursor, const SafetensorsModel& m,
+                         const std::vector<std::string>& names, int rows_each, int cols, bool fill) {
+  QW w;
+  w.spec = QuantSpec{4, 64, false};
+  w.rows = rows_each * (int)names.size();
+  w.cols = cols;
+  auto carve = [&](uint64_t n) {
+    const uint64_t off = align_up(cursor, 256);
+    cursor = off + n;
+    return off;
+  };
+  const uint64_t oq = carve(w.spec.q_bytes(w.rows, cols)), os = carve(w.spec.s_bytes(w.rows, cols)),
+                 ob = carve(w.spec.b_bytes(w.rows, cols));
+  if (!fill) return w;
+  w.q = {buf, oq};
+  w.s = {buf, os};
+  w.b = {buf, ob};
+  uint8_t* base = (uint8_t*)buf.contents;
+  std::vector<float> f((size_t)rows_each * cols);
+  for (size_t k = 0; k < names.size(); ++k) {
+    const TensorView& t = m.get(names[k]);
+    G4_CHECK(t.numel() == (int64_t)rows_each * cols, "drafter %s: %lld values, expected %d x %d", names[k].c_str(),
+             (long long)t.numel(), rows_each, cols);
+    t.to_f32(0, t.numel(), f.data());
+    const uint64_t r0 = (uint64_t)k * rows_each;
+    quantize_rows(f.data(), rows_each, cols, w.spec, base + oq + w.spec.q_bytes(r0, cols),
+                  (uint16_t*)(base + os + w.spec.s_bytes(r0, cols)), (uint16_t*)(base + ob + w.spec.b_bytes(r0, cols)));
+  }
+  qw_pipes(w);
+  return w;
+}
+
+void Engine::Impl::load_drafter(const std::string& dir) {
+  const ModelConfig& c = hdr.cfg;
+  G4_CHECK(tc_mv, "speculative decoding needs the tensor-op matvec (unset G4_NO_MPP / G4_NO_TC_MV)");
+  std::ifstream f(dir + "/config.json");
+  G4_CHECK(f, "drafter: %s/config.json not found", dir.c_str());
+  std::stringstream ss;
+  ss << f.rdbuf();
+  const Json cfg = Json::parse(ss.str());
+  G4_CHECK(cfg.str_or("model_type", "") == "gemma4_assistant", "drafter %s is not a Gemma 4 assistant (model_type %s)",
+           dir.c_str(), cfg.str_or("model_type", "?").c_str());
+  G4_CHECK(!cfg.has("use_ordered_embeddings") || !cfg["use_ordered_embeddings"].boolean(),
+           "drafters with ordered (centroid) embeddings are not supported");
+  const Json& tc = cfg["text_config"];
+  auto d = std::make_unique<Drafter>();
+  d->D = (int)tc["hidden_size"].i64();
+  d->F = (int)tc["intermediate_size"].i64();
+  d->B = (int)cfg["backbone_hidden_size"].i64();
+  const int n_layers = (int)tc["num_hidden_layers"].i64();
+  const Json& rp = tc["rope_parameters"];
+  // The drafter's attention runs on the target's kernels and K/V: everything that shapes it must match.
+  G4_CHECK(d->B == c.hidden && (int)tc["vocab_size"].i64() == c.vocab, "drafter is for another backbone (hidden %d, vocab %lld)",
+           d->B, (long long)tc["vocab_size"].i64());
+  G4_CHECK((int)tc["num_attention_heads"].i64() == c.n_heads && (int)tc["head_dim"].i64() == c.swa_head_dim &&
+               (int)tc["global_head_dim"].i64() == c.full_head_dim && (int)tc["sliding_window"].i64() == c.swa_window &&
+               (int)tc["num_kv_shared_layers"].i64() == n_layers,
+           "drafter attention does not match the target model");
+  G4_CHECK((float)rp["sliding_attention"].num_or("rope_theta", 1e4) == c.swa_rope_theta &&
+               (float)rp["full_attention"].num_or("rope_theta", 1e6) == c.full_rope_theta &&
+               (int)(rp["full_attention"].num_or("partial_rotary_factor", 1.0) * c.full_head_dim) / 2 == c.full_rope_pairs(),
+           "drafter RoPE does not match the target model");
+  G4_CHECK(d->D % 128 == 0 && d->F % 128 == 0 && d->D <= 8192, "drafter shape");
+  int ls = -1, lf = -1;
+  for (int l = 0; l < c.n_layers; ++l) (c.is_full(l) ? lf : ls) = l;
+
+  SafetensorsModel m(dir);
+  auto layer_name = [](int l, const char* n) { return strf("model.layers.%d.%s", l, n); };
+  // Two passes: size everything, then allocate and quantise into place.
+  id<MTLBuffer> wbuf = nil;
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool fill = pass == 1;
+    uint64_t cur = 0;
+    d->pre = pack_qw(wbuf, cur, m, {"pre_projection.weight"}, d->D, 2 * d->B, fill);
+    d->post = pack_qw(wbuf, cur, m, {"post_projection.weight"}, d->B, d->D, fill);
+    d->head = pack_qw(wbuf, cur, m, {"model.embed_tokens.weight"}, c.vocab, d->D, fill);
+    d->layers.resize(n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+      DLayer& L = d->layers[l];
+      L.full = tc["layer_types"][(size_t)l].str() == "full_attention";
+      L.hd = L.full ? c.full_head_dim : c.swa_head_dim;
+      L.qdim = c.n_heads * L.hd;
+      L.target = L.full ? lf : ls;
+      L.q = pack_qw(wbuf, cur, m, {layer_name(l, "self_attn.q_proj.weight")}, L.qdim, d->D, fill);
+      L.o = pack_qw(wbuf, cur, m, {layer_name(l, "self_attn.o_proj.weight")}, d->D, L.qdim, fill);
+      L.gate_up = pack_qw(wbuf, cur, m, {layer_name(l, "mlp.gate_proj.weight"), layer_name(l, "mlp.up_proj.weight")}, d->F,
+                          d->D, fill);
+      L.down = pack_qw(wbuf, cur, m, {layer_name(l, "mlp.down_proj.weight")}, d->D, d->F, fill);
+      d->qmax = std::max(d->qmax, L.qdim);
+    }
+    if (!fill) wbuf = gpu.alloc("drafter_weights_q4", cur);
+  }
+  // Norm weights and layer scalars (fp32).
+  {
+    uint64_t n = (uint64_t)d->D + 1;  // final norm, one
+    for (const DLayer& L : d->layers) n += 4 * (uint64_t)d->D + L.hd + 1;
+    d->small = gpu.alloc("drafter_norms", n * 4);
+    float* base = (float*)d->small.contents;
+    uint64_t off = 0;
+    auto put = [&](const std::string& name, int64_t numel, float dflt) {
+      WRef r{d->small, off * 4};
+      if (m.has(name)) {
+        const TensorView& t = m.get(name);
+        G4_CHECK(t.numel() == numel, "drafter %s: %lld values, expected %lld", name.c_str(), (long long)t.numel(),
+                 (long long)numel);
+        t.to_f32(0, numel, base + off);
+      } else {
+        G4_CHECK(dflt != 0.0f, "drafter tensor %s missing", name.c_str());
+        std::fill(base + off, base + off + numel, dflt);
+      }
+      off += (uint64_t)numel;
+      return r;
+    };
+    d->norm = put("model.norm.weight", d->D, 0.0f);
+    for (int l = 0; l < n_layers; ++l) {
+      DLayer& L = d->layers[l];
+      L.in_norm = put(layer_name(l, "input_layernorm.weight"), d->D, 0.0f);
+      L.q_norm = put(layer_name(l, "self_attn.q_norm.weight"), L.hd, 0.0f);
+      L.post_attn_norm = put(layer_name(l, "post_attention_layernorm.weight"), d->D, 0.0f);
+      L.pre_ffn_norm = put(layer_name(l, "pre_feedforward_layernorm.weight"), d->D, 0.0f);
+      L.post_ffn_norm = put(layer_name(l, "post_feedforward_layernorm.weight"), d->D, 0.0f);
+      L.scalar = put(layer_name(l, "layer_scalar"), 1, 1.0f);
+    }
+  }
+  const uint64_t R = kTcMaxT;
+  d->in = gpu.alloc("drafter_in", R * 2 * d->B * 4);
+  d->in16 = gpu.alloc("drafter_in_bf16", R * 2 * d->B * 2);
+  d->x = gpu.alloc("drafter_x", R * d->D * 4);
+  d->xn = gpu.alloc("drafter_xn", R * d->D * 4);
+  d->xn16 = gpu.alloc("drafter_xn_bf16", R * d->D * 2);
+  d->q = gpu.alloc("drafter_q", R * d->qmax * 4);
+  d->att = gpu.alloc("drafter_attn", R * d->qmax * 4);
+  d->att16 = gpu.alloc("drafter_attn_bf16", R * d->qmax * 2);
+  d->br = gpu.alloc("drafter_branch", R * d->D * 4);
+  d->h = gpu.alloc("drafter_ffn", R * d->F * 4);
+  d->h16 = gpu.alloc("drafter_ffn_bf16", R * d->F * 2);
+  d->logits = gpu.alloc("drafter_logits", R * c.vocab * 4);
+  d->tree = gpu.alloc("drafter_tree_info", sizeof(TreeInfo));
+  for (int i = 0; i < 2; ++i) d->hid[i] = gpu.alloc(strf("drafter_hidden[%d]", i), R * d->B * 4);
+  // Rows >= n of the bf16 inputs feed discarded matrix-unit columns: they must be finite.
+  for (id<MTLBuffer> b : {d->in16, d->xn16, d->att16, d->h16}) memset(b.contents, 0, b.length);
+  if (opt.memory_detail)
+    log_info("drafter: %s (%d layers, hidden %d, q4: %.2f GB)", dir.c_str(), n_layers, d->D, wbuf.length / kGiB);
+  drafter = std::move(d);
+}
+
+// One drafter pass over n rows (inputs staged in drafter->in / in16, TreeInfo in drafter->tree).
+void Engine::Impl::encode_draft(id<MTLComputeCommandEncoder> enc, const int n) {
+  const ModelConfig& c = hdr.cfg;
+  Drafter& d = *drafter;
+  const uint32_t D = (uint32_t)d.D, want16 = n >= 2 ? 2u : 0u;
+  encode_matmul(enc, d.pre, d.in, 0, 2 * d.B, d.x, 0, d.D, n, 0, d.in16);
+  {
+    NormParams np{(uint32_t)n, D, c.rms_eps, 1.0f, D, want16};
+    [enc setComputePipelineState:p_rmsnorm];
+    [enc setBuffer:d.x offset:0 atIndex:0];
+    bindw(enc, d.layers[0].in_norm, 1);
+    [enc setBuffer:d.xn offset:0 atIndex:2];
+    [enc setBytes:&np length:sizeof np atIndex:3];
+    [enc setBuffer:d.xn16 offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  }
+  for (size_t l = 0; l < d.layers.size(); ++l) {
+    const DLayer& L = d.layers[l];
+    const Layer& T = layers[L.target];
+    id<MTLBuffer> kvb = T.full ? kv_full : kv_swa;
+    encode_matmul(enc, L.q, d.xn, 0, d.D, d.q, 0, d.qmax, n, 0, d.xn16);
+
+    AttnParams ap{};
+    ap.T = (uint32_t)n;
+    ap.pos0 = (uint32_t)pos;
+    ap.n_heads = (uint32_t)c.n_heads;
+    ap.kv_heads = (uint32_t)T.kvh;
+    ap.head_dim = (uint32_t)T.hd;
+    ap.cap = T.cap;
+    ap.window = T.full ? 0 : (uint32_t)c.swa_window;
+    ap.ring = T.full ? 0 : 1;
+    ap.derive_k = T.full ? 1 : 0;
+    ap.rope_pairs = (uint32_t)(T.full ? c.full_rope_pairs() : T.hd / 2);
+    ap.rope_theta = T.full ? c.full_rope_theta : c.swa_rope_theta;
+    ap.eps = c.rms_eps;
+    ap.qkv_stride = (uint32_t)d.qmax;
+    ap.out_stride = (uint32_t)d.qmax;
+    ap.tree = 1;
+    const int nkeys = T.full ? pos : std::min(pos, c.swa_window);
+    const int len = split_target > 0 ? split_target : decode_split_len(nkeys);
+    const int n_splits = std::clamp((nkeys + len - 1) / len, 1, kMaxSplits / n);
+    ap.split_len = (uint32_t)((nkeys + n_splits - 1) / n_splits);
+    ap.n_splits = (uint32_t)n_splits;
+
+    // q norm + RoPE at the query position (Q head slots only: grid x = n_heads).
+    [enc setComputePipelineState:T.full ? p_prep_full : p_prep_swa];
+    [enc setBuffer:d.q offset:0 atIndex:0];
+    bindw(enc, L.q_norm, 1);
+    bindw(enc, T.k_norm, 2);
+    [enc setBuffer:kvb offset:T.k_data atIndex:4];
+    [enc setBuffer:kvb offset:T.k_scale atIndex:5];
+    [enc setBuffer:kvb offset:T.v_data atIndex:6];
+    [enc setBuffer:kvb offset:T.v_scale atIndex:7];
+    [enc setBytes:&ap length:sizeof ap atIndex:8];
+    [enc setBuffer:d.tree offset:0 atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(c.n_heads, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+    [enc setComputePipelineState:T.full ? p_attn_full : p_attn_swa];
+    [enc setBuffer:d.q offset:0 atIndex:0];
+    [enc setBuffer:kvb offset:T.k_data atIndex:1];
+    [enc setBuffer:kvb offset:T.k_scale atIndex:2];
+    [enc setBuffer:kvb offset:T.v_data atIndex:3];
+    [enc setBuffer:kvb offset:T.v_scale atIndex:4];
+    bindw(enc, T.k_norm, 5);
+    [enc setBuffer:rope offset:0 atIndex:6];
+    [enc setBuffer:d.att offset:0 atIndex:7];
+    [enc setBuffer:part offset:0 atIndex:8];
+    [enc setBytes:&ap length:sizeof ap atIndex:9];
+    [enc setBuffer:d.tree offset:0 atIndex:10];
+    [enc dispatchThreadgroups:MTLSizeMake(T.kvh, n_splits, n) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (n_splits > 1) {
+      [enc setComputePipelineState:p_reduce];
+      [enc setBuffer:part offset:0 atIndex:0];
+      [enc setBuffer:d.att offset:0 atIndex:1];
+      [enc setBytes:&ap length:sizeof ap atIndex:2];
+      [enc dispatchThreadgroups:MTLSizeMake(c.n_heads, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    if (want16) {
+      NormParams cp{(uint32_t)n, (uint32_t)L.qdim, 0, 0, (uint32_t)d.qmax, 2u};
+      [enc setComputePipelineState:p_to_bf16];
+      [enc setBuffer:d.att offset:0 atIndex:0];
+      [enc setBuffer:d.att16 offset:0 atIndex:1];
+      [enc setBytes:&cp length:sizeof cp atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(L.qdim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    encode_matmul(enc, L.o, d.att, 0, d.qmax, d.br, 0, d.D, n, 0, d.att16);
+    NormParams np{(uint32_t)n, D, c.rms_eps, 1.0f, D, want16};
+    auto add_norm = [&](const WRef& wb, const WRef& wn, id<MTLBuffer> sb, uint64_t soff) {
+      [enc setComputePipelineState:p_add_norm];
+      [enc setBuffer:d.x offset:0 atIndex:0];
+      [enc setBuffer:d.br offset:0 atIndex:1];
+      bindw(enc, wb, 2);
+      bindw(enc, wn, 3);
+      [enc setBuffer:d.xn offset:0 atIndex:4];
+      [enc setBuffer:sb offset:soff atIndex:5];
+      [enc setBytes:&np length:sizeof np atIndex:6];
+      [enc setBuffer:d.xn16 offset:0 atIndex:7];
+      [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    };
+    add_norm(L.post_attn_norm, L.pre_ffn_norm, one, 0);
+    encode_matmul(enc, L.gate_up, d.xn, 0, d.D, d.h, 0, d.F, n, 1, d.xn16, d.h16);
+    encode_matmul(enc, L.down, d.h, 0, d.F, d.br, 0, d.D, n, 0, d.h16);
+    add_norm(L.post_ffn_norm, l + 1 < d.layers.size() ? d.layers[l + 1].in_norm : d.norm, L.scalar.buf, L.scalar.off);
+  }
+  encode_matmul(enc, d.head, d.xn, 0, d.D, d.logits, 0, c.vocab, n, 0, d.xn16);
+  encode_matmul(enc, d.post, d.xn, 0, d.D, d.hid[d.cur ^ 1], 0, d.B, n, 0, d.xn16);
+}
+
+bool Engine::has_drafter() const { return impl_->drafter != nullptr; }
+
+const float* Engine::draft(const int* toks, const int* src, int n) {
+  Impl& I = *impl_;
+  G4_CHECK(I.drafter, "draft: no drafter loaded");
+  G4_CHECK(n >= 1 && n <= kTcMaxT && I.pos > 0, "draft: 1..%d rows after at least one token", kTcMaxT);
+  Drafter& d = *I.drafter;
+  const ModelConfig& c = I.hdr.cfg;
+  const size_t B = (size_t)d.B, K = 2 * B;
+  float* in = (float*)d.in.contents;
+  uint16_t* in16 = (uint16_t*)d.in16.contents;
+  const float* th = (const float*)I.xn.contents + (size_t)(I.last_T - 1) * c.hidden;  // target hidden of pos - 1
+  const float* dh = (const float*)d.hid[d.cur].contents;
+  TreeInfo* tr = (TreeInfo*)d.tree.contents;
+  for (int r = 0; r < n; ++r) {
+    G4_CHECK(toks[r] >= 0 && toks[r] < c.vocab, "draft: token %d", toks[r]);
+    float* row = in + r * K;
+    embed_row(toks[r], row);
+    memcpy(row + B, src[r] < 0 ? th : dh + (size_t)src[r] * B, B * 4);
+    if (n >= 2)
+      for (size_t i = 0; i < K; ++i) in16[r * K + tc_perm((uint32_t)i)] = f32_to_bf16(row[i]);
+    tr->tpos[r] = (uint32_t)I.pos;
+    tr->mask[r] = 0;
+  }
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [I.gpu.queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    I.encode_draft(enc, n);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    G4_CHECK(cb.status == MTLCommandBufferStatusCompleted, "GPU error (drafter): %s",
+             cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+    I.last_gpu = cb.GPUEndTime - cb.GPUStartTime;
+  }
+  d.cur ^= 1;
+  return (const float*)d.logits.contents;
+}
+
+const float* Engine::verify_tree(const int* toks, const int* parents, int n) {
+  Impl& I = *impl_;
+  G4_CHECK(n >= 2 && n <= kTcMaxT && I.tc_mv, "verify_tree: 2..%d tokens on the tensor-op matvec", kTcMaxT);
+  G4_CHECK(I.pos + n <= I.opt.max_ctx, "context full: %d + %d > --ctx %d", I.pos, n, I.opt.max_ctx);
+  G4_CHECK(parents[0] < 0, "verify_tree: node 0 is the root");
+  TreeInfo* tr = (TreeInfo*)I.tree.contents;
+  std::vector<int> depth(n, 0);
+  for (int i = 0; i < n; ++i) {
+    G4_CHECK(toks[i] >= 0 && toks[i] < I.hdr.cfg.vocab, "verify_tree: token %d", toks[i]);
+    G4_CHECK(i == 0 || (parents[i] >= 0 && parents[i] < i), "verify_tree: parent of node %d", i);
+    depth[i] = i == 0 ? 0 : depth[parents[i]] + 1;
+    tr->tpos[i] = (uint32_t)(I.pos + depth[i]);
+    tr->mask[i] = (i == 0 ? 0u : tr->mask[parents[i]]) | (1u << i);
+  }
+  I.last_gpu = 0;
+  I.stage_chunk(toks, n);
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [I.gpu.queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    I.tree_mode = true;
+    I.encode_chunk(enc, n, true);
+    I.tree_mode = false;
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    G4_CHECK(cb.status == MTLCommandBufferStatusCompleted, "GPU error: %s",
+             cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+    I.last_gpu = cb.GPUEndTime - cb.GPUStartTime;
+  }
+  I.tree_toks.assign(toks, toks + n);
+  return (const float*)I.logits.contents;
+}
+
+void Engine::accept_tree(const int* path, int len) {
+  Impl& I = *impl_;
+  const int n = (int)I.tree_toks.size();
+  G4_CHECK(n > 0 && len >= 1 && len <= n && path[0] == 0, "accept_tree: no verified tree / bad path");
+  for (int j = 1; j < len; ++j) G4_CHECK(path[j] > path[j - 1] && path[j] < n, "accept_tree: bad path");
+  const bool q8 = I.opt.kv == KvType::Q8;
+  // Move the path's K/V from chunk slots pos + path[j] to pos + j (path[j] >= j: never overwrites a
+  // source still to be read). Sliding layers: K and V in the ring; full layers: V only (linear).
+  for (int j = 1; j < len; ++j) {
+    if (path[j] == j) continue;
+    const uint64_t ps = (uint64_t)(I.pos + path[j]), pd = (uint64_t)(I.pos + j);
+    for (const Layer& L : I.layers) {
+      uint8_t* base = (uint8_t*)(L.full ? I.kv_full : I.kv_swa).contents;
+      const uint64_t ss = L.full ? ps : ps % L.cap, sd = L.full ? pd : pd % L.cap;
+      const uint64_t drow = (uint64_t)L.hd * I.kv_elt, srow = (uint64_t)(L.hd / 32) * 2;
+      for (int h = 0; h < L.kvh; ++h) {
+        const uint64_t vs = (uint64_t)h * L.cap + ss, vd = (uint64_t)h * L.cap + sd;
+        auto mv = [&](uint64_t data, uint64_t scale) {
+          memcpy(base + data + vd * drow, base + data + vs * drow, drow);
+          if (q8) memcpy(base + scale + vd * srow, base + scale + vs * srow, srow);
+        };
+        mv(L.v_data, L.v_scale);
+        if (!L.full) mv(L.k_data, L.k_scale);
+      }
+    }
+  }
+  const int pos0 = I.pos;
+  for (int j = 0; j < len; ++j) I.hist.push_back(I.tree_toks[path[j]]);
+  I.pos += len;
+  I.last_T = path[len - 1] + 1;  // xn row path[len - 1] holds the final hidden of position pos - 1
+  I.swa_lo = std::max(I.swa_lo, pos0 + n - I.ring);  // the tree wrote ring slots up to pos0 + n - 1
+  I.tree_toks.clear();
 }
 
 std::vector<float> Engine::last_hidden() const {

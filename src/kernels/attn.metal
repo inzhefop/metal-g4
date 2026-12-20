@@ -67,6 +67,7 @@ kernel void attn(const device float* qkv [[buffer(0)]],
                  device float* out [[buffer(7)]],
                  device float* part [[buffer(8)]],
                  constant AttnParams& p [[buffer(9)]],
+                 const device TreeInfo& tr [[buffer(10)]],
                  uint3 tg [[threadgroup_position_in_grid]],
                  uint tid [[thread_index_in_threadgroup]],
                  uint sg [[simdgroup_index_in_threadgroup]],
@@ -85,9 +86,11 @@ kernel void attn(const device float* qkv [[buffer(0)]],
   threadgroup float m_st[G], l_st[G], c_st[G];
 
   const uint kvh = tg.x, split = tg.y, t = tg.z;
-  const uint qp = p.pos0 + t;
-  const uint hi_end = qp + 1;
-  const uint lo_start = (p.window && hi_end > p.window) ? hi_end - p.window : 0;
+  // Tree mode (TreeInfo): query at tpos[t]; keys before pos0 plus the chunk keys in mask[t].
+  const uint qp = p.tree ? tr.tpos[t] : p.pos0 + t;
+  const uint tmask = p.tree ? tr.mask[t] : 0u;
+  const uint hi_end = p.tree ? p.pos0 + (tmask ? 32u - clz(tmask) : 0u) : qp + 1;
+  const uint lo_start = (p.window && qp + 1 > p.window) ? qp + 1 - p.window : 0;
   const uint s0 = lo_start + split * p.split_len;
   // min(hi_end, s0 + split_len) without 32-bit overflow (a single split has split_len = ~0u)
   const uint s1 = s0 >= hi_end ? s0 : hi_end - s0 <= p.split_len ? hi_end : s0 + p.split_len;
@@ -124,9 +127,10 @@ kernel void attn(const device float* qkv [[buffer(0)]],
       const uint kp = kb + sg * 32 + lane;
       float s[G];
       for (int g = 0; g < G; ++g) s[g] = NEG_BIG;
-      if (kp < s1) {
+      if (kp < s1 && (kp < p.pos0 || !p.tree || ((tmask >> (kp - p.pos0)) & 1u))) {
         for (int g = 0; g < G; ++g) s[g] = 0.0f;
         const uint vec = kvh * p.cap + (p.ring ? kp % p.cap : kp);
+        const uint rp = (p.tree && kp >= p.pos0) ? tr.tpos[kp - p.pos0] : kp;  // RoPE position of the key
         for (int e = 0; e < HALF; e += 16) {
           float lo[16], hi[16];
           if (p.derive_k) {
@@ -135,7 +139,7 @@ kernel void attn(const device float* qkv [[buffer(0)]],
             if ((uint)e < p.rope_pairs) {  // rope_pairs is a multiple of 16; other dims: w folded into q
               for (int i = 0; i < 16; ++i) {
                 const float a = lo[i] * kw[e + i], b = hi[i] * kw[HALF + e + i];
-                const float2 cs = float2(rope[(ulong)kp * p.rope_pairs + e + i]);
+                const float2 cs = float2(rope[(ulong)rp * p.rope_pairs + e + i]);
                 lo[i] = a * cs.x - b * cs.y;
                 hi[i] = b * cs.x + a * cs.y;
               }
@@ -229,7 +233,7 @@ kernel void attn(const device float* qkv [[buffer(0)]],
   template [[host_name("attn_" TAG)]] kernel void attn<KVT, HD, G, PVS>(                        \
       const device float*, const device uchar*, const device half*, const device uchar*,         \
       const device half*, const device float*, const device half2*, device float*, device float*, \
-      constant AttnParams&, uint3, uint, uint, uint);
+      constant AttnParams&, const device TreeInfo&, uint3, uint, uint, uint);
 // Full layers (G = 8): P.V split by dims (PVS), 8% faster at 2K-32K than heads per simdgroup.
 ATTN_INST(G4_KV_Q8, 256, 2, false, "q8_swa")
 ATTN_INST(G4_KV_Q8, 512, 8, true, "q8_full")

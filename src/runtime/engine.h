@@ -42,6 +42,9 @@ struct EngineOptions {
   // (an image's soft tokens are always computed in one chunk: they attend to each other).
   std::string vision_path;
   int image_tokens = 280;
+  // Speculative decoding: directory of a Gemma 4 assistant ("MTP") drafter (config.json +
+  // safetensors; empty = none). Loaded at init, quantised to q4 (~0.3 GB with its buffers).
+  std::string drafter_path;
 };
 
 // On-disk KV state (save_state / load_state). Two files per entry:
@@ -130,6 +133,22 @@ class Engine {
   // ([n][vocab], valid until the next call). Requires EngineOptions::all_logits.
   const float* forward_all(const int* tokens, int n);
   int chunk() const;
+
+  // ---- speculative decoding (EngineOptions::drafter_path; runtime/spec.h drives it) ----
+  bool has_drafter() const;
+  // One drafter pass over n rows (1..16), all querying at position pos() over the cached keys (the
+  // drafter has no K/V of its own). Row r drafts the token after toks[r]; its hidden input is the
+  // target's final hidden state of position pos() - 1 (src[r] < 0) or the drafter's output hidden
+  // of row src[r] of the previous draft() call. Returns the drafter's logits [n][vocab] (no softcap).
+  const float* draft(const int* toks, const int* src, int n);
+  // Verify a draft tree of n (2..16) tokens: toks[0] is the root (the next token of the sequence),
+  // parents[i] < i the parent of node i (parents[0] = -1). Node i is computed at position
+  // pos() + depth(i) attending to its ancestors only. Returns softcapped logits [n][vocab]. The
+  // tree's K/V are written but not committed: call accept_tree next.
+  const float* verify_tree(const int* toks, const int* parents, int n);
+  // Commit a root-to-node path of the last verified tree (path[0] = 0, increasing node indices):
+  // its K/V move to positions pos() .. pos() + len - 1, which become cached.
+  void accept_tree(const int* path, int len);
 
   // ---- MTP drafting (prototype, metal-g4 mtp-eval) ----
   // Read-only views of the state a Gemma 4 assistant drafter uses, valid until the next forward():

@@ -72,6 +72,17 @@ struct AttnParams {
   g4_u32 split_len;    // keys per split (decode split-K)
   g4_u32 n_splits;
   g4_u32 out_stride;   // floats per token row of attention output
+  g4_u32 tree;         // 1 = draft-tree verification / drafter queries (TreeInfo at buffer 10 / 9)
+};
+
+// Tree attention (speculative decoding). The chunk's T tokens are nodes of a draft tree stored at
+// cache positions pos0 + t, but query t sits at position tpos[t] (pos0 + its depth: RoPE and the
+// sliding window use that) and sees the keys before pos0 plus the chunk keys pos0 + i whose bit i
+// is set in mask[t] (its ancestors and itself). The MTP drafter uses the same mode with mask 0:
+// every row queries at tpos and sees only the keys before pos0.
+struct TreeInfo {
+  g4_u32 tpos[16];
+  g4_u32 mask[16];
 };
 
 // Prefill attention on the matrix units (attn_prefill.metal). One layer, one prefill chunk of T

@@ -280,6 +280,8 @@ static void test_kv_rope(Gpu& gpu) {
         [e setBuffer:vd offset:0 atIndex:6];
         [e setBuffer:vs offset:0 atIndex:7];
         [e setBytes:&ap length:sizeof ap atIndex:8];
+        TreeInfo tri{};
+        [e setBytes:&tri length:sizeof tri atIndex:9];
         [e dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [e endEncoding];
         [cb commit];
@@ -624,6 +626,7 @@ static void test_gpu_attention(Gpu& gpu) {
         [e setBuffer:bout offset:0 atIndex:7];
         [e setBuffer:bpart offset:0 atIndex:8];
         [e setBytes:&ap length:sizeof ap atIndex:9];
+        { TreeInfo tri{}; [e setBytes:&tri length:sizeof tri atIndex:10]; }
         [e dispatchThreadgroups:MTLSizeMake(kvh, (ns + spt - 1) / spt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (ns > 1) {
           [e setComputePipelineState:gpu.pipeline("attn_reduce")];
@@ -808,6 +811,7 @@ static void perf_attn(Gpu& gpu) {
         [e setBuffer:out offset:0 atIndex:7];
         [e setBuffer:part offset:0 atIndex:8];
         [e setBytes:&ap length:sizeof ap atIndex:9];
+        { TreeInfo tri{}; [e setBytes:&tri length:sizeof tri atIndex:10]; }
         const int spt = sh.full ? 1 : 4;  // attn2: splits per threadgroup = 4 / (G / HG), HG = 2
         const int gy = strcmp(pre, "attn2") != 0 ? (int)ap.n_splits : ((int)ap.n_splits + spt - 1) / spt;
         [e dispatchThreadgroups:MTLSizeMake(kvh, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

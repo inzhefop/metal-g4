@@ -38,6 +38,7 @@ struct ServerOptions {
   bool verbose = true;
   bool dashboard = false;     // full-screen live view (server/dashboard.h) instead of log lines
   std::string sampler_desc;   // shown by the dashboard
+  int spec_nodes = 0;         // speculative decoding: draft nodes per step (needs a drafter); 0 = off
 };
 
 // Runs until `stop` is set (SIGINT / SIGTERM), then finishes the running request and saves.

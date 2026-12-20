@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <iostream>
 #include <cstring>
 #include <map>
@@ -27,6 +28,7 @@
 #include "runtime/mtp_cpu.h"
 #include "runtime/prompt_cache.h"
 #include "runtime/sampler.h"
+#include "runtime/spec.h"
 #include "runtime/vision_tower.h"
 #include "server/chat_template.h"
 #include "server/server.h"
@@ -97,6 +99,7 @@ const std::vector<std::string> kSampler = {"--temp", "--top-k", "--top-p", "--mi
 const std::vector<std::string> kEngine = {"-m", "--ctx", "--kv", "--chunk", "--no-checkpoint", "--vision",
                                           "--image-tokens", "--verbose", "--quiet"};
 const std::vector<std::string> kCache = {"--cache-size", "--cache-dir", "--cache-min"};
+const std::vector<std::string> kSpec = {"--drafter", "--spec-nodes", "--no-spec"};
 
 std::vector<std::string> cmd_options(const std::string& cmd) {
   auto cat = [](std::initializer_list<std::vector<std::string>> parts) {
@@ -105,10 +108,12 @@ std::vector<std::string> cmd_options(const std::string& cmd) {
     return v;
   };
   if (cmd == "serve")
-    return cat({kEngine, kCache, kSampler,
+    return cat({kEngine, kCache, kSampler, kSpec,
                 {"--host", "--port", "--think", "--idle-save", "--unload-after", "--dashboard"}});
-  if (cmd == "run") return cat({kEngine, kCache, kSampler, {"-i", "-p", "-f", "-n", "--image", "--raw", "--think"}});
+  if (cmd == "run")
+    return cat({kEngine, kCache, kSampler, kSpec, {"-i", "-p", "-f", "-n", "--image", "--raw", "--think"}});
   if (cmd == "bench") return cat({kEngine, kCache, {"--prompt", "--gen", "--verify"}});
+  if (cmd == "spec-check") return cat({kEngine, {"--drafter", "--ids"}});
   if (cmd == "mtp-eval")
     return cat({kEngine, kSampler, {"-p", "-f", "-n", "--system", "--drafter", "--k", "--draft-cost"}});
   if (cmd == "logits")
@@ -198,6 +203,7 @@ const CmdHelp kCmds[] = {
      "  -p TEXT, -f FILE           one prompt\n"
      "  --image A.png[,B.jpg]      images placed before the (first) prompt's text; needs --vision\n"
      "                             (in -i: /image PATH attaches a photo to the next message)\n"
+     "  --drafter REPO|DIR         speculative decoding (see metal-g4 help engine; in -i: /spec toggles it)\n"
      "  -n N                       max new tokens per turn (512)\n"
      "  --raw                      no chat template (<|image|> in the text places the images)\n"
      "  --think                    enable thinking; thoughts are shown dimmed on stderr\n"
@@ -240,6 +246,10 @@ const CmdHelp kCmds[] = {
     {"bench", "Development", "prefill and decode speed",
      "metal-g4 bench -m MODEL [--prompt 512] [--gen 128] [--verify 16] [engine options]\n\n"
      "--verify N: GPU time of 1..N-token forwards at depth --prompt (speculative verification cost)."},
+    {"spec-check", "Development", "check speculative decoding against the plain paths",
+     "metal-g4 spec-check -m MODEL --drafter REPO|DIR --ids \"2 105 ...\" [--kv f16] [engine options]\n\n"
+     "GPU drafter vs the CPU reference, a draft tree vs the same paths as plain chunks, and the cache\n"
+     "after accepting a branch vs plain decoding. With --kv f16 expect KL <= ~3e-4, same top-1."},
     {"mtp-eval", "Development", "measure MTP drafter acceptance (prototype)",
      "metal-g4 mtp-eval -m MODEL (-p TEXT | -f PROMPTS) [--drafter NeuR0mancR/Scotoma-2-31B-MTP] [--k 4]\n"
      "          [-n 256] [--system TEXT] [--draft-cost 0.03] [sampler options]\n\n"
@@ -275,6 +285,11 @@ const CmdHelp kCmds[] = {
      "  --vision [FILE]            image input: load the vision tower (models/<model or repo>.g4v,\n"
      "                             or FILE); ~0.7 GB weights + scratch for the --image-tokens budget\n"
      "  --image-tokens N           largest image budget, 70|140|280|560|1120 soft tokens (280)\n"
+     "  --drafter REPO|DIR         speculative decoding with a Gemma 4 31B assistant (MTP) drafter: an HF\n"
+     "                             repo or dir with model_type gemma4_assistant (run, serve); same\n"
+     "                             output distribution, ~1.3x faster sampled / ~1.6x greedy; +0.3 GB\n"
+     "  --spec-nodes N             draft tokens per step, 1..15 (15)\n"
+     "  --no-spec                  turn speculative decoding off (over a --drafter in defaults.conf)\n"
      "  --verbose                  print every GPU allocation at start\n\n"
      "MODEL is a path or a name in models/ (with or without .g4m)."},
 };
@@ -329,6 +344,7 @@ int unknown_command(const std::string& cmd) {
 // Startup block shared by serve and run -i: what is loaded, where memory went, cache state.
 // Why a plain --vision picked the tower it did when it is not the model's own (startup summary).
 std::string g_vision_note;
+std::string g_spec_note;  // drafter line of the startup summary (spec_opts)
 
 void startup_summary(Engine& eng, const PromptCache& cache, const std::string& name) {
   FILE* f = stderr;
@@ -352,6 +368,7 @@ void startup_summary(Engine& eng, const PromptCache& cache, const std::string& n
                               term::dim(f, strf("  up to %d tokens per image · %s", v->max_tokens(),
                                                 term::bytes((double)(v->weight_bytes() + v->scratch_bytes())).c_str())));
   if (eng.vision() && !g_vision_note.empty()) term::kv(f, "", term::dim(f, g_vision_note));
+  if (eng.has_drafter()) term::kv(f, "drafter", g_spec_note);
   if (cache.disk_enabled())
     term::kv(f, "cache", strf("%d saved chat%s · %s of %s on SSD", cache.saved_states(),
                               cache.saved_states() == 1 ? "" : "s", term::bytes((double)cache.disk_used()).c_str(),
@@ -500,6 +517,18 @@ EngineOptions engine_opts(const Args& a) {
   return o;
 }
 
+// Speculative decoding: --drafter REPO|DIR loads a Gemma 4 assistant drafter; --no-spec turns it off
+// again (e.g. over a defaults.conf entry). Returns the draft nodes per step (0 = off).
+int spec_opts(const Args& a, EngineOptions* o) {
+  if (!a.flag("--drafter") || a.flag("--no-spec")) return 0;
+  o->drafter_path = hf_resolve(a.get("--drafter"));
+  const int n = a.geti("--spec-nodes", 15);
+  G4_CHECK(n >= 1 && n <= 15, "--spec-nodes must be 1..15");
+  g_spec_note = std::filesystem::path(o->drafter_path).filename().string() +
+                term::dim(stderr, strf("  speculative decoding · %d draft tokens per step (--no-spec: off)", n));
+  return n;
+}
+
 // SSD prompt cache: --cache-size caps the disk used by saved KV states (all models); 0 disables.
 PromptCacheOptions cache_opts(const Args& a, const char* default_size) {
   PromptCacheOptions o;
@@ -538,16 +567,16 @@ bool is_eos(const ModelConfig& c, int id) {
 
 // Generate until EOS / limit, streaming to stdout. The thinking channel (<|channel> ... <channel|>)
 // goes to stderr dimmed when show_thoughts, else is hidden. Returns generated token count.
-int generate(Engine& eng, Sampler& smp, const float* logits, int max_new, bool show_thoughts, double* t_decode) {
+int generate(Engine& eng, Decoder& dec, const float* logits, int max_new, bool show_thoughts, double* t_decode) {
   const Tokenizer& tok = eng.tokenizer();
   const int ch_open = tok.token_id("<|channel>"), ch_close = tok.token_id("<channel|>");
-  bool in_channel = false;
+  bool in_channel = false, eos = false;
   int n = 0;
   double t0 = now_s();
-  while (n < max_new && eng.pos() < eng.max_ctx() && !g_interrupted) {
-    const std::vector<int>& ctx = eng.cached_tokens();
-    int id = smp.sample(logits, ctx.data(), (int)ctx.size());
-    if (is_eos(eng.config(), id)) break;
+  dec.begin(logits);
+  while (n < max_new && dec.ctx_len() < eng.max_ctx() && !g_interrupted) {
+    const int id = dec.next();
+    if ((eos = is_eos(eng.config(), id))) break;
     if (id == ch_open) {
       in_channel = true;
       if (show_thoughts) fputs("\x1b[2m", stderr);
@@ -564,10 +593,18 @@ int generate(Engine& eng, Sampler& smp, const float* logits, int max_new, bool s
       }
     }
     ++n;
-    logits = eng.forward(&id, 1);
   }
+  dec.finish(!eos);  // the cache keeps every shown token (the EOS is not part of it)
   *t_decode = now_s() - t0;
   return n;
+}
+
+// " · spec 2.9 tok/step" for the run summary (empty without speculative decoding).
+std::string spec_summary(const Decoder& dec) {
+  const Decoder::Stats& s = dec.stats();
+  if (!dec.speculative() || s.steps == 0) return "";
+  return strf(" · spec %.2f tok/step (draft %.1f + verify %.1f ms)", (double)s.spec_tokens / s.steps,
+              1e3 * s.draft_s / s.steps, 1e3 * s.verify_s / s.steps);
 }
 
 // Model name for display: file name without directory and .g4m.
@@ -579,10 +616,13 @@ std::string model_label(const Args& a) {
 }
 
 int cmd_run(const Args& a) {
-  Engine eng(engine_opts(a));
+  EngineOptions eo = engine_opts(a);
+  const int spec_nodes = spec_opts(a, &eo);
+  Engine eng(eo);
   const ModelConfig& c = eng.config();
   Sampler smp = Sampler::from_tokenizer(eng.tokenizer(), c.vocab);
   smp.reset(sampler_opts(a));
+  Decoder dec(eng, smp, spec_nodes);
   const int max_new = a.geti("-n", 512);
   const bool raw = a.flag("--raw"), think = a.flag("--think");
   PromptCache cache(eng, cache_opts(a, "16G"));
@@ -612,7 +652,7 @@ int cmd_run(const Args& a) {
     PrefillInfo pi;
     const float* logits = cache.prefill(convo, &pi);
     double tp = now_s() - t0, td = 0;
-    int n = generate(eng, smp, logits, max_new, think, &td);
+    int n = generate(eng, dec, logits, max_new, think, &td);
     g_interrupted = 0;
     if (!raw) {
       int end = 106;  // <turn|> closes the model turn in the cache
@@ -623,10 +663,10 @@ int cmd_run(const Args& a) {
     }
     convo = eng.cached_tokens();
       fprintf(stderr, "\n%s\n",
-            term::dim(stderr, strf("[prompt %zu tok (%d cached%s), %d computed in %.2fs (%.0f tok/s) | gen %d tok %.2f tok/s | ctx %d/%d]",
+            term::dim(stderr, strf("[prompt %zu tok (%d cached%s), %d computed in %.2fs (%.0f tok/s) | gen %d tok %.2f tok/s%s | ctx %d/%d]",
                                    prompt_len, pi.reused, pi.from_disk ? " from disk" : "", pi.computed, tp,
-                                   pi.computed / std::max(tp - pi.t_disk, 1e-9), n, n / std::max(td, 1e-9), eng.pos(),
-                                   eng.max_ctx())).c_str());
+                                   pi.computed / std::max(tp - pi.t_disk, 1e-9), n, n / std::max(td, 1e-9),
+                                   spec_summary(dec).c_str(), eng.pos(), eng.max_ctx())).c_str());
   };
 
   if (a.flag("-i")) {
@@ -637,9 +677,19 @@ int cmd_run(const Args& a) {
     fprintf(stderr, "\n  %s\n", term::dim(stderr, eng.vision() ? "empty line, Ctrl-D or Ctrl-C to quit · /image PATH attaches "
                                                                  "a photo to your next message"
                                                                : "empty line, Ctrl-D or Ctrl-C to quit").c_str());
+    if (dec.available()) fprintf(stderr, "  %s\n", term::dim(stderr, "/spec toggles speculative decoding").c_str());
     while (!g_interrupted) {
       fprintf(stderr, "\n%s ", term::paint(stderr, "1;38;5;117", "you ›").c_str());
       if (!std::getline(std::cin, line) || line.empty()) break;
+      if (line == "/spec") {
+        if (!dec.available()) {
+          fprintf(stderr, "%s\n", term::dim(stderr, "no drafter loaded (start with --drafter REPO|DIR)").c_str());
+        } else {
+          dec.set_enabled(!dec.speculative());
+          fprintf(stderr, "%s\n", term::dim(stderr, dec.speculative() ? "speculative decoding on" : "speculative decoding off").c_str());
+        }
+        continue;
+      }
       if (line == "/image" || line.rfind("/image ", 0) == 0) {
         const std::string path = typed_path(line.substr(6));
         if (path.empty()) {
@@ -683,7 +733,8 @@ void on_stop_signal(int) { g_stop = true; }
 int cmd_serve(const Args& a) {
   if (a.flag("--dashboard") && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)))
     die("--dashboard needs an interactive terminal (stdin and stdout)");
-  const EngineOptions eo = engine_opts(a);
+  EngineOptions eo = engine_opts(a);
+  const int spec_nodes = spec_opts(a, &eo);
   const PromptCacheOptions co = cache_opts(a, "16G");
   auto engp = std::make_unique<Engine>(eo);
   auto cachep = std::make_unique<PromptCache>(*engp, co);
@@ -696,6 +747,7 @@ int cmd_serve(const Args& a) {
   o.idle_save_s = a.getf("--idle-save", 30);
   o.unload_after_s = a.getf("--unload-after", 10) * 60;
   o.sampler = sampler_opts(a);
+  o.spec_nodes = spec_nodes;
   o.verbose = !a.flag("--quiet");
   o.model_name = model_label(a);
   o.sampler_desc = sampler_summary(o.sampler) + (o.thinking ? " · thinking on" : "");
@@ -809,6 +861,86 @@ double overlap(const SparseDist& p, const SparseDist& q) {  // sum_i min(p_i, q_
 double prob_of(const SparseDist& p, int id) {
   auto it = std::lower_bound(p.begin(), p.end(), std::make_pair(id, -1.0f));
   return it != p.end() && it->first == id ? it->second : 0.0;
+}
+
+// ---- spec-check: speculative decoding against the plain paths ---------------------------------
+// After a prefill of --ids: the GPU drafter vs the CPU reference drafter (runtime/mtp_cpu), a
+// branching draft tree (Engine::verify_tree) vs the same paths as plain chunks, and the cache after
+// accept_tree vs a plain decode of the accepted tokens. Use --kv f16 (Q8 KV turns any summation-order
+// change into ~1e-3 KL); expect KL <= ~3e-4 and equal top-1 everywhere.
+int cmd_spec_check(const Args& a) {
+  EngineOptions eo = engine_opts(a);
+  const std::string ddir = hf_resolve(a.get("--drafter"));
+  eo.drafter_path = ddir;
+  Engine eng(eo);
+  const int V = eng.config().vocab, H = eng.config().hidden;
+  std::vector<int> ids;
+  {
+    std::stringstream ss(a.get("--ids"));
+    for (int x; ss >> x;) ids.push_back(x);
+  }
+  G4_CHECK(ids.size() >= 8, "--ids: give a prompt of at least 8 tokens (> 1,100 to wrap the sliding window)");
+  auto cmp = [&](const char* what, const float* p, const float* q) {  // KL(softmax p || softmax q)
+    double mp = *std::max_element(p, p + V), mq = *std::max_element(q, q + V), sp = 0, sq = 0, k = 0;
+    for (int i = 0; i < V; ++i) sp += exp(p[i] - mp), sq += exp(q[i] - mq);
+    for (int i = 0; i < V; ++i) {
+      const double lp = p[i] - mp - log(sp), lq = q[i] - mq - log(sq);
+      k += exp(lp) * (lp - lq);
+    }
+    const int ap = (int)(std::max_element(p, p + V) - p), aq = (int)(std::max_element(q, q + V) - q);
+    printf("  %-34s KL %.2e  top-1 %s\n", what, k, ap == aq ? "same" : "DIFFERENT");
+  };
+  auto row = [&](const float* l, int r) { return std::vector<float>(l + (size_t)r * V, l + (size_t)(r + 1) * V); };
+  const float* l0 = eng.forward(ids.data(), (int)ids.size(), true);
+  const int n = eng.pos(), r = (int)(std::max_element(l0, l0 + V) - l0);
+
+  printf("drafter, GPU (q4) vs CPU (fp32), %d keys:\n", n);
+  {
+    MtpDrafter dr(ddir);
+    std::vector<float> emb(H), cl(V), ch(H), cl2(V), ch2(H);
+    const Engine::DraftView v = eng.draft_view();
+    eng.embed_row(r, emb.data());
+    dr.step(emb.data(), v.hidden, v, n, n, cl.data(), ch.data());
+    const int src = -1;
+    const std::vector<float> g1 = row(eng.draft(&r, &src, 1), 0);
+    cmp("depth 1", cl.data(), g1.data());
+    std::vector<int> idx(V);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + 3, idx.end(), [&](int x, int y) { return g1[x] > g1[y]; });
+    const int t3[3] = {idx[0], idx[1], idx[2]}, s3[3] = {0, 0, 0};
+    const float* g2 = eng.draft(t3, s3, 3);
+    for (int k = 0; k < 3; ++k) {
+      eng.embed_row(t3[k], emb.data());
+      dr.step(emb.data(), ch.data(), v, n, n, cl2.data(), ch2.data());
+      cmp(strf("depth 2, rank-%d branch", k).c_str(), cl2.data(), g2 + (size_t)k * V);
+    }
+  }
+
+  // Tree: root r with branches a (3 deep) and b (2 deep); tokens taken from the prompt.
+  const int a1 = ids[ids.size() / 2], a2 = ids[ids.size() / 3], a3 = ids[1], b1 = ids[ids.size() / 4], b2 = ids[2];
+  const int tt[6] = {r, a1, a2, a3, b1, b2}, par[6] = {-1, 0, 1, 2, 0, 4};
+  printf("tree [r [a1 a2 a3] [b1 b2]] vs plain chunks:\n");
+  const float* tl = eng.verify_tree(tt, par, 6);
+  std::vector<float> L(tl, tl + 6 * (size_t)V);
+  eng.rewind(n);  // nothing was committed (no accept_tree)
+  const int ca[4] = {r, a1, a2, a3}, cb[3] = {r, b1, b2};
+  const float* c = eng.forward_rows(ca, 4);
+  for (int k = 0; k < 4; ++k) cmp(strf("node %d (chain a row %d)", k, k).c_str(), c + (size_t)k * V, L.data() + (size_t)k * V);
+  eng.rewind(n);
+  c = eng.forward_rows(cb, 3);
+  cmp("node 4 (chain b row 1)", c + V, L.data() + 4 * (size_t)V);
+  cmp("node 5 (chain b row 2)", c + 2 * (size_t)V, L.data() + 5 * (size_t)V);
+  eng.rewind(n);
+
+  printf("cache after accepting [r b1 b2], next token:\n");
+  const int x = ids[3], path[3] = {0, 4, 5};
+  eng.verify_tree(tt, par, 6);
+  eng.accept_tree(path, 3);
+  const std::vector<float> g = row(eng.forward(&x, 1), 0);
+  eng.rewind(n);
+  for (int t : cb) eng.forward(&t, 1);
+  cmp("vs plain decode of r b1 b2 x", eng.forward(&x, 1), g.data());
+  return 0;
 }
 
 int cmd_mtp_eval(const Args& a) {
@@ -1637,6 +1769,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "bench") return cmd_bench(a);
     if (cmd == "mtp-eval") return cmd_mtp_eval(a);
+    if (cmd == "spec-check") return cmd_spec_check(a);
     if (cmd == "info") return cmd_info(a);
     if (cmd == "models") return cmd_models(a);
     if (cmd == "rm") return cmd_rm(a);
