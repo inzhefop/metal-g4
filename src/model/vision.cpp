@@ -204,11 +204,7 @@ void G4vHeader::validate(uint64_t file_size) const {
 }
 
 std::string default_vision_path(const std::string& source) {
-  std::string name = source;
-  while (!name.empty() && name.back() == '/') name.pop_back();
-  if (size_t at = name.find('@'); at != std::string::npos) name = name.substr(0, at);
-  if (size_t sl = name.rfind('/'); sl != std::string::npos) name = name.substr(sl + 1);
-  return data_path("models/" + name + ".g4v");
+  return data_path("models/" + converted_stem(source) + ".g4v");
 }
 
 std::string find_vision_file(const std::string& g4m_path, const G4mHeader& h, std::string* note) {

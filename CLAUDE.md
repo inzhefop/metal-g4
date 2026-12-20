@@ -38,17 +38,17 @@ cmake -S . -B build && cmake --build build -j 12        # builds metal-g4, metal
 ./build/metal-g4-tests [json|quant|sampler|vision|gpu|kv_rope|attn] # unit tests (synthetic data, no model needed)
 ./build/metal-g4-tests perf | perf_prefill | perf_attn   # kernel throughput at real shapes (not pass/fail)
 
-./build/metal-g4 convert google/gemma-4-31B-it --quant q4k # -> models/gemma-4-31B-it-q4k.g4m (-o overrides)
+./build/metal-g4 convert google/gemma-4-31B-it --quant q4k # -> models/gemma-4-31b-it-q4k.g4m (-o overrides)
       # [--group 32|64|128] [--embed-quant qN] [--override down=q6,qkv@0-5=q8] [--no-qat]
       # [--imatrix cache/<model>.g4im] [--legacy-quant]
 ./build/metal-g4 calib -m <q8 model> -f a.txt[,b.txt] -o cache/<name>.g4im # activation stats for --imatrix
       # text files of your own (~15K tokens of chat-formatted text is enough, <bos> separates documents)
 ./build/metal-g4 quant-eval <repo> --imatrix cache/<name>.g4im [--layers 0,30,59] [--rows 512] # compare 4-bit formats
 ./build/metal-g4 quant-alloc <repo> --imatrix cache/<name>.g4im --budget 0.495G # per-tensor bits; prints convert flags
-./build/metal-g4 convert-vision google/gemma-4-31B-it    # -> models/gemma-4-31B-it.g4v (vision tower, q8,
+./build/metal-g4 convert-vision google/gemma-4-31B-it    # -> models/gemma-4-31b-it.g4v (vision tower, q8,
       # 0.67 GB; convert writes it too unless --no-vision); tools/check_g4v.py checks it against the checkpoint
 ./build/metal-g4 preprocess img.png [--image-tokens 280] [-o out.bin] # image -> patch grid (dev; see Validation)
-./build/metal-g4 vision-features --vision gemma-4-31B-it --image img.png [--image-tokens 280] [-o f.bin] [--runs N]
+./build/metal-g4 vision-features --vision gemma-4-31b-it --image img.png [--image-tokens 280] [-o f.bin] [--runs N]
       # GPU vision tower -> soft tokens (dev); with -m MODEL it runs inside the Engine on lent buffers
       # run/serve/bench/logits: --vision [FILE] loads the tower at startup (bare: <model stem>.g4v or
       # models/<source repo>.g4v, else Google's base tower, noted at startup), --image-tokens N = max per image
@@ -87,7 +87,7 @@ new flag there too (and to its help text). `start.sh` passes `[all]` defaults be
 
 `convert` takes any HF repo id (`org/name[@rev]`, `$HF_TOKEN` for gated) or local dir. Downloads
 resume into `cache/hf/<org>/<repo>`; a `.g4-manifest` there makes later runs offline. `-m` and
-`info` accept a path or a bare name from `models/` (e.g. `-m gemma-4-31B-it-q4k`). Finetunes work if the architecture matches — `ModelConfig::from_hf` rejects
+`info` accept a path or a bare name from `models/` (e.g. `-m gemma-4-31b-it-q4k`). Finetunes work if the architecture matches — `ModelConfig::from_hf` rejects
 anything else with the exact mismatch. QAT checkpoints (`google/gemma-4-31B-it-qat-q4_0-unquantized`)
 are auto-detected and stored losslessly as q4 sym/g32.
 

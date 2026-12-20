@@ -34,7 +34,7 @@ such as `--ctx` for `convert`, skips it. Flags in a command's own section are ch
 
 ```ini
 [serve]
--m gemma-4-31B-it-q4k
+-m gemma-4-31b-it-q4k
 --min-p 0.05
 ```
 
@@ -56,7 +56,7 @@ Downloads (if needed), checks and quantizes a Gemma 4 31B checkpoint into a `.g4
 
 | Option | Default | |
 |---|---|---|
-| `-o FILE` | `models/<repo>-q<N>.g4m` | output path |
+| `-o FILE` | `models/<repo>-q<N>.g4m` | output path (by default the repo name in lower case, like every converted file) |
 | `--quant q4k\|q4\|q5\|q6\|q8` | `q4` | format of the transformer weights (`q4k`: 4-bit super-blocks, see below) |
 | `--group 32\|64\|128` | auto (32 for QAT, else 64) | values per scale group |
 | `--embed-quant qN` | auto (≥ q6 unless QAT) | bits for the token embedding (also the output head) |
@@ -315,7 +315,7 @@ turns each image into up to 280 "soft tokens" by default; they sit in the contex
    For a model converted earlier, run `metal-g4 convert-vision google/gemma-4-31B-it`.
 2. Start with `--vision`. It looks for `models/<model name>.g4v`, then for the tower of the
    repo the model was converted from, and otherwise uses Google's base-model tower
-   (`models/gemma-4-31B-it.g4v`): most finetunes ship it unchanged. The startup
+   (`models/gemma-4-31b-it.g4v`): most finetunes ship it unchanged. The startup
    summary says when it falls back. `--vision FILE` picks a tower explicitly.
 3. Send pictures from a chat frontend or an API client (see [HTTP API](#http-api)),
    `metal-g4 run --image photo.jpg -p "..."`, or `/image PATH` in `metal-g4 run -i`.
@@ -426,7 +426,7 @@ it mostly picks the attention output projections and the QKV projections of late
 | + allocation (+3%: 61 matrices at q5, 8 at q6) | 18.15 GB | **0.0304** | **0.145** | **94.9%** |
 
 ```sh
-./build/metal-g4 quant-alloc google/gemma-4-31B-it --imatrix cache/gemma-4-31B-it.g4im --budget 0.495G
+./build/metal-g4 quant-alloc google/gemma-4-31B-it --imatrix cache/gemma-4-31b-it.g4im --budget 0.495G
 # prints e.g.  --quant q4k --override o@0=q5,...
 ```
 
@@ -441,11 +441,11 @@ that looks like your use: chat-formatted conversations plus some prose. About 15
 ```sh
 R=google/gemma-4-31B-it                                                        # or any finetune
 ./build/metal-g4 convert $R --quant q8                                         # reference for calibration
-./build/metal-g4 calib -m gemma-4-31B-it-q8 -f my_chats.txt -o cache/gemma-4-31B-it.g4im
-./build/metal-g4 quant-alloc $R --imatrix cache/gemma-4-31B-it.g4im --budget 0.495G \
-    | tail -1 > cache/gemma-4-31B-it-alloc.txt                                 # +3% (0.53 GB)
-bash -c "./build/metal-g4 convert $R $(cat cache/gemma-4-31B-it-alloc.txt) \
-    --imatrix cache/gemma-4-31B-it.g4im -o models/gemma-4-31B-it-q4k-im-mix.g4m"
+./build/metal-g4 calib -m gemma-4-31b-it-q8 -f my_chats.txt -o cache/gemma-4-31b-it.g4im
+./build/metal-g4 quant-alloc $R --imatrix cache/gemma-4-31b-it.g4im --budget 0.495G \
+    | tail -1 > cache/gemma-4-31b-it-alloc.txt                                 # +3% (0.53 GB)
+bash -c "./build/metal-g4 convert $R $(cat cache/gemma-4-31b-it-alloc.txt) \
+    --imatrix cache/gemma-4-31b-it.g4im -o models/gemma-4-31b-it-q4k-im-mix.g4m"
 ```
 
 Pass the flags through `bash` as shown: zsh does not split `$(...)` into separate arguments.
@@ -569,7 +569,7 @@ HF transformers ⟷ `tools/reference.py` (fp32 NumPy, matched layer by layer to 
 `tools/hf_layer_check.py`) ⟷ the engine.
 
 ```sh
-M=gemma-4-31B-it-q8   # validate with a q8 model (convert --quant q8 first)
+M=gemma-4-31b-it-q8   # validate with a q8 model (convert --quant q8 first)
 IDS="2 $(./build/metal-g4 tokenize -m $M '<|turn>user
 Explain why the sky is blue, briefly.<turn|>
 <|turn>model

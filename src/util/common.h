@@ -29,6 +29,16 @@ inline double now_s() {
 // <root>/cache/{hf,kv} (HF downloads, saved prompt-cache states). `sub` is relative to the root.
 inline std::string data_path(const std::string& sub) { return std::string(G4_ROOT_DIR) + "/" + sub; }
 
+// File stem for a converted model / tower / drafter: the repo name of an HF id or directory
+// ("org/Name@rev" -> "name"), lower-cased.
+inline std::string converted_stem(std::string name) {
+  while (!name.empty() && name.back() == '/') name.pop_back();
+  if (size_t at = name.find('@'); at != std::string::npos) name = name.substr(0, at);
+  if (size_t sl = name.rfind('/'); sl != std::string::npos) name = name.substr(sl + 1);
+  for (char& ch : name) ch = (char)tolower((unsigned char)ch);
+  return name;
+}
+
 inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // Sizes shown to the user are binary: 1 GB = 1024^3 bytes (as parse_size reads "20G").

@@ -213,7 +213,7 @@ const CmdHelp kCmds[] = {
      "  plus the engine options (metal-g4 help engine)"},
     {"convert", "Models", "download a Hugging Face model and quantize it into models/",
      "metal-g4 convert ORG/REPO[@REV] | DIR [options]\n\n"
-     "  -o FILE                    output (models/<repo>-<quant>.g4m)\n"
+     "  -o FILE                    output (models/<repo, lower case>-<quant>.g4m)\n"
      "  --quant q4k|q4|q5|q6|q8    weight format (q4); q4k = 4-bit super-blocks, best at 4.5 bits\n"
      "  --imatrix FILE             activation statistics from metal-g4 calib (activation-aware rounding)\n"
      "  --override SPEC            per-tensor bits, e.g. down=q6,o@0-3=q5 (from metal-g4 quant-alloc)\n"
@@ -316,8 +316,8 @@ void help_overview() {
   }
   printf("\n  %s\n", term::accent(f, "Examples").c_str());
   printf("    metal-g4 convert google/gemma-4-31B-it --quant q4k\n");
-  printf("    metal-g4 serve -m gemma-4-31B-it-q4k --min-p 0.05\n");
-  printf("    metal-g4 run -m gemma-4-31B-it-q4k -i\n\n");
+  printf("    metal-g4 serve -m gemma-4-31b-it-q4k --min-p 0.05\n");
+  printf("    metal-g4 run -m gemma-4-31b-it-q4k -i\n\n");
 }
 
 int help_command(const std::string& name) {
@@ -1753,11 +1753,8 @@ int main(int argc, char** argv) {
       o.kquant = qarg == "q4k" || qarg == "Q4K";
       o.bits = o.kquant ? 4 : parse_bits(qarg);
       o.output = a.get("-o");
-      if (o.output.empty()) {  // models/<repo name>-q<bits>.g4m
-        std::string name = o.source;
-        while (!name.empty() && name.back() == '/') name.pop_back();
-        if (size_t at = name.find('@'); at != std::string::npos) name = name.substr(0, at);
-        if (size_t sl = name.rfind('/'); sl != std::string::npos) name = name.substr(sl + 1);
+      if (o.output.empty()) {  // models/<repo name, lower case>-q<bits>.g4m
+        const std::string name = converted_stem(o.source);
         std::filesystem::create_directories(data_path("models"));
         o.output = data_path(o.kquant ? strf("models/%s-q4k.g4m", name.c_str())
                                       : strf("models/%s-q%d.g4m", name.c_str(), o.bits));

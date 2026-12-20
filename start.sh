@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # start.sh — run build/metal-g4, building it first when needed. Behaves like ./build/metal-g4, e.g.
-#   ./start.sh serve -m gemma-4-31B-it-q4k --min-p 0.05
+#   ./start.sh serve -m gemma-4-31b-it-q4k --min-p 0.05
 #   ./start.sh help
 # It checks the platform and build tools, (re)configures and builds incrementally (quiet unless
 # something fails), then replaces itself with build/metal-g4.

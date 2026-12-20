@@ -37,8 +37,8 @@ scheduling and no tool calling. The whole GPU serves the one story you are writi
 decision is about the things an RP session does all evening:
 
 ```
-$ ./start.sh serve -m gemma-4-31B-it-q4k --min-p 0.05 --dry 0.8
-serving gemma-4-31B-it-q4k on http://127.0.0.1:8080/v1 (OpenAI-compatible; context 32768 tokens)
+$ ./start.sh serve -m gemma-4-31b-it-q4k --min-p 0.05 --dry 0.8
+serving gemma-4-31b-it-q4k on http://127.0.0.1:8080/v1 (OpenAI-compatible; context 32768 tokens)
 [chat] prompt 2980 tok (6 cached, 2974 computed in 4.66s, 638 tok/s) | gen 69 tok 25.25 tok/s | stop | ctx 3049/32768
 [chat] prompt 2980 tok (2979 cached, 1 computed in 0.04s, 25 tok/s) | gen 70 tok 25.35 tok/s | stop | ctx 3050/32768   ← swipe
 [chat] prompt 3067 tok (2976 cached, 91 computed in 0.22s, 414 tok/s) | gen 78 tok 24.90 tok/s | stop | ctx 3145/32768   ← your next message
@@ -90,14 +90,14 @@ And underneath:
 ## 🚀 Quick start
 
 ```sh
-# 1. Download and convert a model (writes models/gemma-4-31B-it-q4k.g4m)
+# 1. Download and convert a model (writes models/gemma-4-31b-it-q4k.g4m)
 ./start.sh convert google/gemma-4-31B-it --quant q4k
 
 # 2. Start the server for your frontend
-./start.sh serve -m gemma-4-31B-it-q4k --min-p 0.05 --dry 0.8
+./start.sh serve -m gemma-4-31b-it-q4k --min-p 0.05 --dry 0.8
 
 # …or play directly in the terminal (empty line or Ctrl-D quits; the story is saved)
-./start.sh run -m gemma-4-31B-it-q4k -i
+./start.sh run -m gemma-4-31b-it-q4k -i
 ```
 
 `start.sh` checks your tools, builds on first use and then runs `metal-g4`. Any Gemma 4 31B
@@ -110,7 +110,7 @@ Put the flags you always use in `defaults.conf` (created on first run, git-ignor
 
 ```ini
 [serve]
--m gemma-4-31B-it-q4k
+-m gemma-4-31b-it-q4k
 --min-p 0.05
 --dry 0.8
 --dashboard

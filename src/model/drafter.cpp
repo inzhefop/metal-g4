@@ -167,11 +167,7 @@ G4dFile read_g4d(const std::string& path) {
 }
 
 std::string default_drafter_path(const std::string& source) {
-  std::string name = source;
-  while (!name.empty() && name.back() == '/') name.pop_back();
-  if (size_t at = name.find('@'); at != std::string::npos) name = name.substr(0, at);
-  if (size_t sl = name.rfind('/'); sl != std::string::npos) name = name.substr(sl + 1);
-  return data_path("models/" + name + ".g4d");
+  return data_path("models/" + converted_stem(source) + ".g4d");
 }
 
 void convert_drafter(const std::string& source, const std::string& output) {
