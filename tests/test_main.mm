@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <functional>
 #include <random>
+#include <sstream>
 #include <unordered_set>
 #include <string>
 #include <vector>
@@ -872,6 +873,209 @@ static void perf_qmv(Gpu& gpu) {
   }
 }
 
+// Multi-token tensor-op matvec (qmv_tc_*) vs the CPU reference, and its speed vs qmv with grid.y = T.
+static void run_qmv_tc(Gpu& gpu, const std::string& kname, id<MTLBuffer> bq, id<MTLBuffer> bs, id<MTLBuffer> bb,
+                       id<MTLBuffer> bx, id<MTLBuffer> by, const QmvParams& p, int ks, int reps = 1,
+                       double* gpu_s = nullptr) {
+  id<MTLCommandBuffer> cb = [gpu.queue commandBuffer];
+  id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+  [e setComputePipelineState:gpu.pipeline(kname)];
+  [e setBuffer:bq offset:0 atIndex:0];
+  [e setBuffer:bs offset:0 atIndex:1];
+  [e setBuffer:bb offset:0 atIndex:2];
+  [e setBuffer:bx offset:0 atIndex:3];
+  [e setBuffer:by offset:0 atIndex:4];
+  [e setBytes:&p length:sizeof p atIndex:5];
+  static id<MTLBuffer> yh = gpu.alloc("tc_yh", 16 * 32768 * 2);  // GeGLU bf16 copy (checked separately)
+  [e setBuffer:yh offset:0 atIndex:6];
+  const uint32_t rows = kname.find("_m16") != std::string::npos ? 16 : 32;
+  const uint32_t sgs = kname.find("s8_") != std::string::npos ? 8 : 4;
+  const uint32_t tiles = (p.N + rows - 1) / rows, per_tg = sgs / ks;
+  for (int r = 0; r < reps; ++r)
+    [e dispatchThreadgroups:MTLSizeMake((tiles + per_tg - 1) / per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * sgs, 1, 1)];
+  [e endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (gpu_s) *gpu_s = (cb.GPUEndTime - cb.GPUStartTime) / reps;
+}
+
+static void test_qmv_tc(Gpu& gpu) {
+  const int N = 256, K = 2048;
+  for (QuantSpec sp : {QuantSpec{4, 256, false}, QuantSpec{4, 64, false}, QuantSpec{4, 32, true}, QuantSpec{5, 64, false},
+                       QuantSpec{6, 64, false}, QuantSpec{8, 64, false}}) {
+    std::string tag = sp.kq() ? std::string("q4k") : strf("q%d%c_g%d", sp.bits, sp.sym ? 's' : 'a', sp.group);
+    const bool has_h = tag == "q4k" || tag == "q4a_g64";
+    auto w = randn((size_t)2 * N * K, 21);
+    QMat m = make_qmat(w, 2 * N, K, sp);
+    id<MTLBuffer> bq = gpu.alloc("q", m.q.size()), bs = gpu.alloc("s", m.s.size() * 2), bb = gpu.alloc("b", m.b.size() * 2);
+    memcpy(bq.contents, m.q.data(), m.q.size());
+    memcpy(bs.contents, m.s.data(), m.s.size() * 2);
+    memcpy(bb.contents, m.b.data(), m.b.size() * 2);
+    auto xv = randn((size_t)16 * K, 7, 1.0f);
+    for (int k = 0; k < K; k += 97) xv[k] *= 300.0f;  // a few outlier channels like the real activations
+    id<MTLBuffer> bx = gpu.alloc("x", xv.size() * 4), by = gpu.alloc("y", (size_t)16 * 2 * N * 4);
+    for (auto& v : xv) v = (float)(_Float16)v;  // reference on the fp16-rounded activations
+    auto dot = [&](int t, int n) {
+      double acc = 0;
+      for (int k = 0; k < K; ++k) acc += (double)m.deq[(size_t)n * K + k] * xv[(size_t)t * K + k];
+      return acc;
+    };
+    for (const char* xt : {"h", "b"})
+    for (int mode = 0; mode < 3 && (xt[0] == 'b' || has_h); ++mode)
+      for (int ks : {1, 4}) {
+        for (int t = 0; t < 16; ++t)  // activations as fp16 / bf16 in tc_perm order
+          for (int k = 0; k < K; ++k) {
+            const float v = xv[(size_t)t * K + k];
+            uint16_t bits;
+            if (xt[0] == 'h') { _Float16 h = (_Float16)v; memcpy(&bits, &h, 2); }
+            else { uint32_t u; memcpy(&u, &v, 4); bits = (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16); }
+            ((uint16_t*)bx.contents)[(size_t)t * K + tc_perm(k)] = bits;
+          }
+        if (ks == 4 && mode != 0) continue;
+        for (int T : {1, 3, 8, 16}) {
+          const int n_out = mode == 1 ? N : 2 * N;
+          memset(by.contents, 0, (size_t)16 * 2 * N * 4);
+          QmvParams p{(uint32_t)n_out, (uint32_t)K, (uint32_t)T, (uint32_t)K, (uint32_t)(2 * N), 30.0f};
+          const std::string pre = std::string(mode == 0 ? (ks == 4 ? "qmv_tc_ks_" : "qmv_tc_") : mode == 1 ? "qmv_tc_geglu_" : "qmv_tc_softcap_") + xt + "_";
+          run_qmv_tc(gpu, pre + tag, bq, bs, bb, bx, by, p, ks);
+          const float* y = (const float*)by.contents;
+          double max_err = 0, max_ref = 0, leak = 0;
+          for (int t = 0; t < 16; ++t)
+            for (int n = 0; n < n_out; ++n) {
+              const float got = y[(size_t)t * 2 * N + n];
+              if (t >= T) { leak = std::max(leak, (double)std::fabs(got)); continue; }
+              double r = dot(t, n);
+              if (mode == 1) { double g = r, u = dot(t, n + N); r = 0.5 * g * (1 + std::tanh(0.7978845608 * (g + 0.044715 * g * g * g))) * u; }
+              if (mode == 2) r = 30.0 * std::tanh(r / 30.0);
+              max_err = std::max(max_err, std::fabs(got - r));
+              max_ref = std::max(max_ref, std::fabs(r));
+            }
+          // fp16 weights inside the matrix unit; bf16 activations round to 8 bits (the reference uses fp16 ones).
+          const double tol = xt[0] == 'h' ? 2e-3 : 1.5e-2;
+          EXPECT(max_err <= tol * std::max(1.0, max_ref) && leak == 0, "%s%s T=%d: max err %.3g (max |ref| %.3g), rows past T %.3g",
+                 pre.c_str(), tag.c_str(), T, max_err, max_ref, leak);
+        }
+      }
+  }
+}
+
+static void perf_qmv_tc(Gpu& gpu) {
+  struct Shape {
+    const char* name;
+    int N, K, mode;
+  } shapes[] = {{"qkv(swa)", 16384, 5376, 0}, {"o(swa)", 5376, 8192, 0},  {"gate_up", 21504, 5376, 1},
+                {"down", 5376, 21504, 0},     {"lm_head", 262144, 5376, 2}};
+  QuantSpec sp{4, 256, false};
+  const std::string tag = "q4k";
+  if (const char* v = getenv("TC_OCC")) {  // register pressure: max threads per threadgroup of each pipeline
+    std::stringstream vs(v);
+    for (std::string name; std::getline(vs, name, ',');) {
+      id<MTLComputePipelineState> ps = gpu.pipeline(name);
+      printf("  %-28s maxThreads %4lu  staticTG %lu B\n", name.c_str(), (unsigned long)ps.maxTotalThreadsPerThreadgroup,
+             (unsigned long)ps.staticThreadgroupMemoryLength);
+    }
+    return;
+  }
+  if (const char* v = getenv("TC_VARIANT")) {  // profiling: kernel names on one shape (TC_SHAPE=N,K; default qkv)
+    int N = 16384, K = 5376;
+    if (const char* sh = getenv("TC_SHAPE")) sscanf(sh, "%d,%d", &N, &K);
+    uint64_t qb = sp.q_bytes(N, K), sb = sp.s_bytes(N, K), bb = sp.b_bytes(N, K);
+    id<MTLBuffer> bq = gpu.alloc("pq", 2 * qb), bs = gpu.alloc("ps", 2 * sb), bz = gpu.alloc("pb", 2 * bb);  // 2N rows for GeGLU
+    qb *= 2, sb *= 2, bb *= 2;
+    std::mt19937 rng(3);
+    for (uint64_t i = 0; i < qb / 4; ++i) ((uint32_t*)bq.contents)[i] = rng();
+    for (uint64_t i = 0; i < sb / 2; ++i) ((uint16_t*)bs.contents)[i] = 0x1000 + (rng() & 0xff);
+    for (uint64_t i = 0; i < bb / 4; ++i) ((uint32_t*)bz.contents)[i] = rng();
+    id<MTLBuffer> bx = gpu.alloc("px", (uint64_t)16 * K * 4), by = gpu.alloc("py", (uint64_t)16 * N * 4);
+    memset(bx.contents, 0, (size_t)16 * K * 4);
+    std::stringstream vs(v);
+    std::vector<std::string> names;
+    for (std::string name; std::getline(vs, name, ',');) names.push_back(name);
+    std::vector<double> best(names.size(), 1e9);
+    const int T = getenv("TC_T") ? atoi(getenv("TC_T")) : 4;
+    for (int round = 0; round < 8; ++round)
+      for (size_t i = 0; i < names.size(); ++i) {
+        QmvParams p{(uint32_t)N, (uint32_t)K, (uint32_t)T, (uint32_t)K, (uint32_t)N, 30.0f};
+        double g;
+        if (names[i].rfind("qmv_tc", 0) == 0) {
+          run_qmv_tc(gpu, names[i], bq, bs, bz, bx, by, p, names[i].find("_ks8") != std::string::npos ? 8 : names[i].find("_ks2") != std::string::npos ? 2 : names[i].find("_ks_") != std::string::npos ? 4 : 1, 10, &g);
+        } else {  // reference: qmv with grid.y = T
+          id<MTLCommandBuffer> cb = [gpu.queue commandBuffer];
+          id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+          [e setComputePipelineState:gpu.pipeline(names[i])];
+          [e setBuffer:bq offset:0 atIndex:0];
+          [e setBuffer:bs offset:0 atIndex:1];
+          [e setBuffer:bz offset:0 atIndex:2];
+          [e setBuffer:bx offset:0 atIndex:3];
+          [e setBuffer:by offset:0 atIndex:4];
+          [e setBytes:&p length:sizeof p atIndex:5];
+          for (int rep = 0; rep < 10; ++rep)
+            [e dispatchThreadgroups:MTLSizeMake(N / 16, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [e endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          g = (cb.GPUEndTime - cb.GPUStartTime) / 10;
+        }
+        best[i] = std::min(best[i], g);
+      }
+    for (size_t i = 0; i < names.size(); ++i) {
+      const bool two = names[i].find("geglu") != std::string::npos;  // reads gate and up
+      const double bytes = (qb + sb + bb) / (two ? 1.0 : 2.0);
+      printf("  %-24s %7.1f us  %6.1f GB/s\n", names[i].c_str(), best[i] * 1e6, bytes / best[i] / 1e9);
+    }
+    return;
+  }
+  printf("  shape      T   qmv x T rows   qmv_tc      (us, GPU; ratio vs qmv T=1)\n");
+  for (auto& s : shapes) {
+    const int rows = s.mode == 1 ? 2 * s.N : s.N;
+    uint64_t qb = sp.q_bytes(rows, s.K), sb = sp.s_bytes(rows, s.K), bb = std::max<uint64_t>(sp.b_bytes(rows, s.K), 16);
+    id<MTLBuffer> bq = gpu.alloc("pq", qb), bs = gpu.alloc("ps", sb), bz = gpu.alloc("pb", bb);
+    std::mt19937 r(1);
+    for (uint64_t i = 0; i < qb / 4; ++i) ((uint32_t*)bq.contents)[i] = r();
+    for (uint64_t i = 0; i < sb / 2; ++i) ((uint16_t*)bs.contents)[i] = 0x1000 + (r() & 0xff);
+    for (uint64_t i = 0; i < bb / 4; ++i) ((uint32_t*)bz.contents)[i] = r();
+    id<MTLBuffer> bx = gpu.alloc("px", (uint64_t)16 * s.K * 4), by = gpu.alloc("py", (uint64_t)16 * s.N * 4);
+    for (int i = 0; i < 16 * s.K; ++i) ((float*)bx.contents)[i] = (float)((int)(r() % 2001) - 1000) / 1000.0f;
+    id<MTLBuffer> bxh = gpu.alloc("pxh", (uint64_t)16 * s.K * 2);
+    for (int i = 0; i < 16 * s.K; ++i) ((_Float16*)bxh.contents)[i] = (_Float16)((float*)bx.contents)[i];
+    const char* pre = s.mode == 0 ? "qmv_" : s.mode == 1 ? "qmv_geglu_" : "qmv_softcap_";
+    const bool ks = s.mode == 0 && s.N <= 8192;
+    const std::string qk = s.mode == 0 && ks ? "qmv_ks_" + tag : pre + tag;
+    const std::string tpre = std::string(s.mode == 0 ? (ks ? "qmv_tc_ks_" : "qmv_tc_") : s.mode == 1 ? "qmv_tc_geglu_" : "qmv_tc_softcap_") + "h_";
+    double base = 0;
+    for (int T : {1, 2, 4, 8, 16}) {
+      QmvParams p{(uint32_t)s.N, (uint32_t)s.K, (uint32_t)T, (uint32_t)s.K, (uint32_t)s.N, 30.0f};
+      double best_q = 1e9, best_t = 1e9;
+      for (int it = 0; it < 6; ++it) {
+        if (T <= 8) {
+          id<MTLCommandBuffer> cb = [gpu.queue commandBuffer];
+          id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+          [e setComputePipelineState:gpu.pipeline(qk)];
+          [e setBuffer:bq offset:0 atIndex:0];
+          [e setBuffer:bs offset:0 atIndex:1];
+          [e setBuffer:bz offset:0 atIndex:2];
+          [e setBuffer:bx offset:0 atIndex:3];
+          [e setBuffer:by offset:0 atIndex:4];
+          [e setBytes:&p length:sizeof p atIndex:5];
+          const uint32_t rpt = ks ? 4 : 16;
+          for (int rep = 0; rep < 5; ++rep)
+            [e dispatchThreadgroups:MTLSizeMake((s.N + rpt - 1) / rpt, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [e endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          best_q = std::min(best_q, (cb.GPUEndTime - cb.GPUStartTime) / 5);
+        }
+        double g;
+        run_qmv_tc(gpu, tpre + tag, bq, bs, bz, bxh, by, p, ks ? 4 : 1, 5, &g);
+        best_t = std::min(best_t, g);
+      }
+      if (T == 1) base = best_q;
+      printf("  %-9s %3d   %7.1f (%.2f)  %7.1f (%.2f)   tc %.0f GB/s\n", s.name, T, T <= 8 ? best_q * 1e6 : 0.0,
+             T <= 8 ? best_q / base : 0.0, best_t * 1e6, best_t / base, (qb + sb + bb) / best_t / 1e9);
+    }
+  }
+}
+
 // Image preprocessing and the .g4v header (no model needed). Expected values come from
 // tools/reference.py, which matches transformers bit for bit; tools/check_preprocess.py compares
 // whole images through the ImageIO decoder.
@@ -1051,6 +1255,15 @@ int main(int argc, char** argv) {
       Gpu gpu;
       test_gpu_attention(gpu);
       printf("gpu_attention done\n");
+    }
+    if (want("qmv_tc")) {
+      Gpu gpu;
+      test_qmv_tc(gpu);
+      printf("qmv_tc done\n");
+    }
+    if (filter == "perf_tc") {
+      Gpu gpu;
+      perf_qmv_tc(gpu);
     }
     if (filter == "perf") {  // only on explicit request
       Gpu gpu;

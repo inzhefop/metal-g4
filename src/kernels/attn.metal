@@ -89,7 +89,8 @@ kernel void attn(const device float* qkv [[buffer(0)]],
   const uint hi_end = qp + 1;
   const uint lo_start = (p.window && hi_end > p.window) ? hi_end - p.window : 0;
   const uint s0 = lo_start + split * p.split_len;
-  const uint s1 = min(hi_end, s0 + p.split_len);
+  // min(hi_end, s0 + split_len) without 32-bit overflow (a single split has split_len = ~0u)
+  const uint s1 = s0 >= hi_end ? s0 : hi_end - s0 <= p.split_len ? hi_end : s0 + p.split_len;
 
   const device float* q = qkv + t * p.qkv_stride + kvh * G * HD;
   for (uint i = tid; i < G * HD; i += 32 * NSG) qs[i] = q[i];
@@ -297,7 +298,8 @@ kernel void attn2(const device float* qkv [[buffer(0)]],
   const uint hi_end = qp + 1;
   const uint lo_start = (p.window && hi_end > p.window) ? hi_end - p.window : 0;
   const uint s0 = lo_start + split * p.split_len;
-  const uint s1 = min(hi_end, s0 + p.split_len);
+  // min(hi_end, s0 + split_len) without 32-bit overflow (a single split has split_len = ~0u)
+  const uint s1 = s0 >= hi_end ? s0 : hi_end - s0 <= p.split_len ? hi_end : s0 + p.split_len;
 
   const device float* q = qkv + t * p.qkv_stride + kvh * G * HD;
   for (uint i = tid; i < G * HD; i += 32 * NSG) qs[i] = q[i];

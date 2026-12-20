@@ -83,7 +83,7 @@ kernel void rmsnorm(const device float* x [[buffer(0)]],
   for (uint i = tid; i < p.D; i += NT) {
     const float v = xr[i] * inv * w[i];
     o[i] = v;
-    if (p.bf16_out) out16[t * p.D + i] = (bfloat)v;
+    if (p.bf16_out) out16[t * p.D + (p.bf16_out == 2 ? tc_perm(i) : i)] = (bfloat)v;
   }
 }
 
@@ -137,7 +137,7 @@ kernel void add_norm(device float* x [[buffer(0)]],
     if (i < D) {
       const float v = xv[k] * inv_x * w_next[i];
       o[i] = v;
-      if (p.bf16_out) xn16[t * D + i] = (bfloat)v;
+      if (p.bf16_out) xn16[t * D + (p.bf16_out == 2 ? tc_perm(i) : i)] = (bfloat)v;
     }
   }
 }
@@ -196,7 +196,7 @@ kernel void to_bf16(const device float* in [[buffer(0)]],
                     constant NormParams& p [[buffer(2)]],
                     uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.D) return;
-  out16[(ulong)gid.y * p.D + gid.x] = (bfloat)in[(ulong)gid.y * p.in_stride + gid.x];
+  out16[(ulong)gid.y * p.D + (p.bf16_out == 2 ? tc_perm(gid.x) : gid.x)] = (bfloat)in[(ulong)gid.y * p.in_stride + gid.x];
 }
 
 // In-place final-logit softcap over [T][vocab]: y = c * tanh(y / c).

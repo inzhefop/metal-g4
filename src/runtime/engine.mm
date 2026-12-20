@@ -44,6 +44,10 @@ struct QW {  // quantized weight matrix
   QuantSpec spec;
   id<MTLComputePipelineState> mv, mv_ks, mv_geglu, mv_softcap, mm, mm_mpp;
   id<MTLComputePipelineState> mv1 = nil;  // T = 1, one row per threadgroup (gate_up, down only)
+  // 2 <= T <= kTcMaxT: tensor-op matvec (qmv_tc_*, reads tc_perm-ordered bf16 activations);
+  // tc_ks = simdgroups splitting K (tc for mode 0, tc_geglu for mode 1).
+  id<MTLComputePipelineState> tc = nil, tc_geglu = nil, tc_softcap = nil;
+  int tc_ks = 1, tc_geglu_ks = 1;
 };
 
 struct Layer {
@@ -59,7 +63,8 @@ struct Layer {
 
 constexpr int kQmvRowsPerTg = 16;  // R(4) * SG(4) in qmv.metal
 constexpr int kMaxSplits = 128;
-constexpr int kSmallT = 8;  // T above this uses the GEMM path
+constexpr int kSmallT = 8;  // T above this uses the GEMM path (unless the tensor-op matvec takes it)
+constexpr int kTcMaxT = 16; // T in [2, kTcMaxT] runs on qmv_tc_* (one 16-token tile)
 constexpr uint64_t kMaxSegment = 8ull << 30;
 constexpr int kApKB = 1024;  // keys per block in tensor-op prefill attention
 
@@ -172,6 +177,10 @@ struct Engine::Impl {
   int qkv_stride = 0, attn_stride = 0;
   bool use_mpp = true;  // G4_NO_MPP=1 selects the fp32 GEMM
   bool tc_attn = true;  // tensor-op prefill attention (G4_NO_TC_ATTN=1: scalar kernel)
+  bool tc_mv = true;    // 2..kTcMaxT tokens on the tensor-op matvec (G4_NO_TC_MV=1: qmv / GEMM)
+  int logits_row = 0;   // row of `logits` holding the last token's logits (tensor-op matvec: T - 1)
+  bool tc_chunk(int T) const { return tc_mv && T >= 2 && T <= kTcMaxT && !chunk_img; }
+  bool tc_layout_ok();
   // Tensor-op prefill attention Q precision: fp32 (default) or fp16 (G4_AP_PREC=f16: faster at
   // long context, but measurably less accurate at sensitive tokens).
   bool ap_q16 = false;
@@ -223,6 +232,17 @@ QW Engine::Impl::make_qw(const std::string& name) {
   w.mv_softcap = gpu.pipeline("qmv_softcap_" + tag);
   w.mm = gpu.pipeline("qmm_" + tag);
   w.mm_mpp = gpu.pipeline("qmm_mpp_" + tag);
+  // Tensor-op matvec: split K across simdgroups for narrow matrices (more threadgroups in flight);
+  // each part must be a whole number of 128-wide steps.
+  auto ks_for = [&](int want) {
+    while (want > 1 && (w.cols % (128 * want)) != 0) want /= 2;
+    return want;
+  };
+  w.tc_ks = ks_for(w.rows <= 8192 ? 4 : 2);
+  w.tc = gpu.pipeline(w.tc_ks == 4 ? "qmv_tc_ks_b_" + tag : w.tc_ks == 2 ? "qmv_tc_ks2_b_" + tag : "qmv_tc_b_" + tag);
+  w.tc_geglu_ks = ks_for(2);
+  w.tc_geglu = gpu.pipeline(w.tc_geglu_ks == 2 ? "qmv_tc_geglu_ks2_b_" + tag : "qmv_tc_geglu_b_" + tag);
+  w.tc_softcap = gpu.pipeline("qmv_tc_softcap_b_" + tag);
   return w;
 }
 
@@ -239,6 +259,7 @@ void Engine::Impl::load(const EngineOptions& o) {
   }
   use_mpp = !getenv("G4_NO_MPP");
   tc_attn = !getenv("G4_NO_TC_ATTN");
+  tc_mv = use_mpp && !getenv("G4_NO_TC_MV") && tc_layout_ok();
   if (const char* pr = getenv("G4_AP_PREC")) {
     G4_CHECK(std::string(pr) == "f16" || std::string(pr) == "f32", "G4_AP_PREC must be f32 or f16");
     ap_q16 = std::string(pr) == "f16";
@@ -346,7 +367,7 @@ void Engine::Impl::load(const EngineOptions& o) {
     ap_o = act("prefill_attn_out", "attn_out", rows * c.full_head_dim * 4);
     ap_ml = gpu.alloc("prefill_attn_stats", rows * 2 * 4);
   }
-  logits = gpu.alloc("logits", (uint64_t)c.vocab * 4);
+  logits = gpu.alloc("logits", (uint64_t)kTcMaxT * c.vocab * 4);  // tensor-op matvec: every row
   tokens = gpu.alloc("tokens", (uint64_t)C * 4);
   part = gpu.alloc("attn_partials", (uint64_t)c.n_heads * kMaxSplits * (c.full_head_dim + 2) * 4);
   one = gpu.alloc("const_one", 4);
@@ -541,6 +562,36 @@ void Engine::Impl::load_weights() {
     log_info("read %.2f GB of weights in %.1fs (%.1f GB/s)", total / kGiB, now_s() - t0, read_gbps);
 }
 
+// qmv_tc unpacks weights straight into the matrix unit's (implementation-defined) operand layout:
+// check it is the one tc_perm assumes, else run 2..16-token chunks on the old kernels.
+bool Engine::Impl::tc_layout_ok() {
+  id<MTLBuffer> b = [gpu.device newBufferWithLength:32 * 128 * 2 * 4 options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> cb = [gpu.queue commandBuffer];
+  id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+  [e setComputePipelineState:gpu.pipeline("qmv_tc_probe")];
+  [e setBuffer:b offset:0 atIndex:0];
+  [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [e endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  const int* o = (const int*)b.contents;
+  std::vector<int> seen(32 * 128, 0);
+  bool ok = true;
+  for (int lane = 0; lane < 32 && ok; ++lane) {
+    const int* l = o + lane * 128 * 2;
+    const int q = l[0] / 4, r0 = l[1];
+    for (int h = 0; h < 2; ++h)
+      for (int g = 0; g < 8; ++g)
+        for (int sb = 0; sb < 2; ++sb)
+          for (int j = 0; j < 4; ++j) {
+            const int i = 64 * h + 8 * g + 4 * sb + j, col = 16 * g + 4 * q + j, row = r0 + 8 * sb + 16 * h;
+            if (l[2 * i] != col || l[2 * i + 1] != row || row >= 32 || seen[row * 128 + col]++) ok = false;
+          }
+  }
+  if (!ok) log_info("tensor-op matvec disabled: unexpected matrix-unit operand layout (2..16-token chunks use qmv)");
+  return ok;
+}
+
 void Engine::Impl::encode_matmul(id<MTLComputeCommandEncoder> enc, const QW& w, id<MTLBuffer> xb, uint64_t xoff,
                                  int x_stride, id<MTLBuffer> yb, uint64_t yoff, int y_stride, int T, int mode,
                                  id<MTLBuffer> x16) {
@@ -555,6 +606,19 @@ void Engine::Impl::encode_matmul(id<MTLComputeCommandEncoder> enc, const QW& w, 
   bindw(enc, w.b, 2);
   [enc setBuffer:xb offset:xoff atIndex:3];
   [enc setBuffer:yb offset:yoff atIndex:4];
+  if (tc_chunk(T)) {  // tensor-op matvec on the tc_perm-ordered bf16 copy (row stride K), 32 rows per simdgroup
+    G4_CHECK(x16 != nil, "tensor-op matvec needs the bf16 activation copy");
+    p.N = (uint32_t)(mode == 1 ? w.rows / 2 : w.rows);
+    p.x_stride = (uint32_t)w.cols;
+    const int ks = mode == 0 ? w.tc_ks : mode == 1 ? w.tc_geglu_ks : 1;
+    [enc setBuffer:x16 offset:0 atIndex:3];
+    [enc setComputePipelineState:mode == 0 ? w.tc : mode == 1 ? w.tc_geglu : w.tc_softcap];
+    [enc setBytes:&p length:sizeof p atIndex:5];
+    [enc setBuffer:h16 offset:0 atIndex:6];  // mode 1 writes down's input there
+    const uint32_t tiles = (p.N + 31) / 32, per_tg = 4 / ks;
+    [enc dispatchThreadgroups:MTLSizeMake((tiles + per_tg - 1) / per_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return;
+  }
   if (mode == 0 && (T > kSmallT || chunk_img)) {
     p.N = (uint32_t)w.rows;
     if (use_mpp) {  // tensor-op GEMM on bf16 activations (x16, row stride K): 128 tokens x 64 rows
@@ -686,8 +750,9 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
   const uint32_t H = c.hidden;
   // Prefill GEMMs read bf16 activation copies; producers write them only when needed.
   // A chunk with image tokens always takes this path (its attention needs the per-query key limits).
-  const bool gemm = use_mpp && (T > kSmallT || all_rows || chunk_img);
-  const uint32_t want16 = gemm ? 1u : 0u;
+  const bool tcm = !all_rows && tc_chunk(T);  // tensor-op matvec: producers write tc_perm bf16 copies
+  const bool gemm = use_mpp && !tcm && (T > kSmallT || all_rows || chunk_img);
+  const uint32_t want16 = gemm ? 1u : tcm ? 2u : 0u;
 
   // Embedding.
   {
@@ -777,10 +842,10 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
 
     // Attention.
     int n_splits = 1;
-    if (T == 1) {
-      const int nkeys = L.full ? pos + 1 : std::min(pos + 1, c.swa_window);
+    if (T == 1 || (!gemm && T <= kTcMaxT)) {  // decode / verification: split K (partials hold T * splits <= kMaxSplits)
+      const int nkeys = L.full ? pos + T : std::min(pos + T, c.swa_window);
       const int len = split_target > 0 ? split_target : decode_split_len(nkeys);
-      n_splits = std::clamp((nkeys + len - 1) / len, 1, kMaxSplits);
+      n_splits = std::clamp((nkeys + len - 1) / len, 1, kMaxSplits / T);
       ap.split_len = (uint32_t)((nkeys + n_splits - 1) / n_splits);
     } else {
       ap.split_len = 0xFFFFFFFFu;
@@ -815,13 +880,13 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
       [enc setBuffer:part offset:0 atIndex:0];
       [enc setBuffer:attn offset:0 atIndex:1];
       [enc setBytes:&ap length:sizeof ap atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(c.n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake(c.n_heads, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     }
 
     // Output projection + residual + pre-FFN norm.
-    if (gemm && !tc_attn && !(skip & kO)) {  // scalar attention path: convert its output for o_proj
-      NormParams cp{(uint32_t)T, (uint32_t)L.qdim, 0, 0, (uint32_t)attn_stride, 1};
+    if (((gemm && !tc_attn) || tcm) && !(skip & kO)) {  // convert the attention output for o_proj
+      NormParams cp{(uint32_t)T, (uint32_t)L.qdim, 0, 0, (uint32_t)attn_stride, tcm ? 2u : 1u};
       [enc setComputePipelineState:p_to_bf16];
       [enc setBuffer:attn offset:0 atIndex:0];
       [enc setBuffer:attn16 offset:0 atIndex:1];
@@ -847,8 +912,8 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
     // MLP.
     if (astats) accum(enc, xn, astats_off[l] + H + L.qdim, (int)H, (int)H, T);
     if (skip & kGu) {
-    } else if (T <= kSmallT && !chunk_img) {
-      encode_matmul(enc, L.gate_up, xn, 0, H, hbuf, 0, c.ffn, T, 1);
+    } else if ((T <= kSmallT || tcm) && !chunk_img) {
+      encode_matmul(enc, L.gate_up, xn, 0, H, hbuf, 0, c.ffn, T, 1, xn16);
     } else {
       encode_matmul(enc, L.gate_up, xn, 0, H, gu, 0, 2 * c.ffn, T, 0, xn16);
       NormParams gp{(uint32_t)T, (uint32_t)c.ffn, 0, 0, 0, want16};
@@ -886,9 +951,12 @@ void Engine::Impl::encode_chunk(id<MTLComputeCommandEncoder> enc, const int T, b
     [enc setBuffer:logits_all offset:0 atIndex:0];
     [enc setBytes:&sp length:sizeof sp atIndex:1];
     [enc dispatchThreads:MTLSizeMake(c.vocab, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  } else if (want_logits && !(skip & kLm) && tcm) {  // every row (flat cost), last one at row T - 1
+    encode_matmul(enc, embed, xn, 0, H, logits, 0, c.vocab, T, 2, xn16);
   } else if (want_logits && !(skip & kLm)) {
     encode_matmul(enc, embed, xn, (uint64_t)(T - 1) * H * 4, H, logits, 0, c.vocab, 1, 2);
   }
+  logits_row = tcm && want_logits ? T - 1 : 0;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1452,7 +1520,7 @@ const float* Engine::forward(const int* toks, int n, bool want_logits) {
     }
     I.after_forward(toks + i, T);
   }
-  return want_logits ? (const float*)I.logits.contents : nullptr;
+  return want_logits ? (const float*)I.logits.contents + (size_t)I.logits_row * I.hdr.cfg.vocab : nullptr;
 }
 
 double Engine::last_gpu_time() const { return impl_->last_gpu; }
@@ -1586,6 +1654,15 @@ std::vector<float> Engine::act_stats() const {
   return std::vector<float>(p, p + I.astats_n);
 }
 int Engine::chunk() const { return impl_->C; }
+
+const float* Engine::forward_rows(const int* toks, int n) {
+  Impl& I = *impl_;
+  G4_CHECK(n >= 1 && n <= kTcMaxT, "forward_rows takes 1..%d tokens", kTcMaxT);
+  G4_CHECK(n == 1 || I.tc_mv, "forward_rows needs the tensor-op matvec (unset G4_NO_MPP / G4_NO_TC_MV)");
+  for (int i = 0; i < n; ++i) G4_CHECK(!is_image_id(toks[i]), "forward_rows takes text tokens only");
+  const float* l = forward(toks, n, true);
+  return n == 1 ? l : (const float*)I.logits.contents;  // rows 0 .. n - 1
+}
 
 const float* Engine::forward_all(const int* toks, int n) {
   Impl& I = *impl_;

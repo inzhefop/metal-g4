@@ -122,6 +122,10 @@ class Engine {
   // token, valid until the next call; nullptr when want_logits is false.
   const float* forward(const int* tokens, int n, bool want_logits = true);
 
+  // Speculative verification: run 1..16 tokens and return softcapped logits for every one of them
+  // ([n][vocab], valid until the next call). 2..16 tokens cost about one tensor-op matvec pass.
+  const float* forward_rows(const int* tokens, int n);
+
   // Evaluation: run up to `chunk` tokens and return softcapped logits for all of them
   // ([n][vocab], valid until the next call). Requires EngineOptions::all_logits.
   const float* forward_all(const int* tokens, int n);

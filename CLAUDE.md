@@ -67,7 +67,9 @@ cmake -S . -B build && cmake --build build -j 12        # builds metal-g4, metal
       # context size ≤ --ctx
 ./build/metal-g4 chat-template --messages msgs.json [--think]    # debug: print the Gemma 4 rendering
 ./build/metal-g4 bench -m <model.g4m> [--prompt 512] [--gen 128] # prints wall and GPU ms/token
-./build/metal-g4 logits -m <model.g4m> --ids "2 105 ..." -o out.bin [--decode | --all]
+      # [--verify 16]: GPU time of 1..N-token forwards at depth --prompt (verification cost)
+./build/metal-g4 logits -m <model.g4m> --ids "2 105 ..." -o out.bin [--decode | --all | --verify N]
+      # --verify N: chunks of N tokens with every row's logits (Engine::forward_rows, tensor-op matvec)
       # prompt-cache check: [--warm IDS [--reply IDS] [--via-disk --cache-dir DIR]] (see Validation)
 ./build/metal-g4 ppl   -m <model.g4m> -f text.txt                # see caveat below
 ./build/metal-g4 tokenize (-m <model.g4m> | --tokenizer tokenizer.json) "text"
@@ -91,7 +93,8 @@ attention: ~20% faster at 32K but less accurate at sensitive tokens; default f32
 sliding-layer attn2 split, multiple of 32, default 32), `G4_ATTN1=1` (old attn kernel for sliding
 layers too), `G4_NO_FUSE=1` (separate QKV-projection and prep dispatches), `G4_KSPLIT_N=N` (use K-split
 matvec for outputs ≤ N rows, default 8192, 0 disables), `G4_QMV1=0` (decode gate_up / down on
-`qmv` / `qmv_ks` instead of `qmv1_*`), `G4_METALLIB=path`, `G4_NO_KEEP_RESIDENT=1` (no residency keeper, see below).
+`qmv` / `qmv_ks` instead of `qmv1_*`), `G4_NO_TC_MV=1` (2..16-token chunks on `qmv` / GEMM instead of
+`qmv_tc`), `G4_METALLIB=path`, `G4_NO_KEEP_RESIDENT=1` (no residency keeper, see below).
 
 **GPU residency after idle** (measured 2026-12-20): ~2 s after the last command buffer macOS evicts the
 residency set; the next commit then waits ~10 ms per GB before the GPU starts (19 GB: 200–300 ms;
@@ -286,7 +289,8 @@ q4k → q5 → q6, embed q6 → q8): +3% (0.53 GB) mostly upgrades `o` and late-
 - `src/runtime/` — `Gpu` (device, pipeline cache, allocation ledger, residency set) and `Engine`
   (memory plan, segmented weight load, forward-pass encoding, debug switches). `main.cpp` = CLI.
 - `src/kernels/` — `shared.h` holds param structs shared by host and Metal (keep layouts in sync).
-  `qmv.metal` decode matvec (+ fused GeGLU / softcap epilogues, K-split variant), `qmm_mpp.metal`
+  `qmv.metal` decode matvec (+ fused GeGLU / softcap epilogues, K-split variant), `qmv_tc.metal`
+  2..16-token matvec on the matrix units (verification, short prompt tails), `qmm_mpp.metal`
   prefill GEMM on tensor ops (bf16 activations read from device × fp16-dequantized weight tile in
   threadgroup memory → fp32), `qmm.metal` fp32 fallback GEMM (`G4_NO_MPP`), `norm.metal`
   embed/rmsnorm/add_norm/qkv_prep/geglu/softcap/to_bf16, `attn.metal` attention + split-K reduce.
@@ -428,6 +432,23 @@ Speculative decoding (measured 2026-12-04, not implemented):
   verify step with 1 / 2 / 3 drafts. With today's verify cost (c(2..4) = 1.36 / 1.79 / 2.25) the best
   is 1 draft ≈ 1.2× (2 drafts 1.12×, 3+ slower); a verify that costs ~1.1× at T ≤ 4 would give ~1.9×
   at 3 drafts. So the multi-token matvec (see above), not the drafter, is what limits it.
+- Verification kernel (2026-12-20, `qmv_tc.metal`): weights unpacked once into the matrix unit's
+  left operand (cooperative tensor, automatic layout, no threadgroup staging), activations bf16 in
+  `tc_perm` order. Whole forward at 512 deep: 1.96× a decode step at T = 2, 2.13× at T = 16 (old:
+  2.64× at 4, 5.2× at 8); at 4K / 12K 2.1 / 2.2× at T = 4 after giving T > 1 attention K-splits
+  (partials capped at T × splits ≤ 128). Kernel level 1.4–1.9× a decode matvec, flat in T. Limits:
+  the matrix unit computes ≥ 16 token columns (4 or 8 cost the same), ~0.6–0.8× the weights' memory
+  time by itself, and it does not overlap well with the loads + unpack (down: matmul alone 90 µs,
+  + unpack 117, full 189, memory floor 115). Tried without gain: fp32 right operand (4× slower,
+  converted per run), linear-layout left operand (3×), prefetch 2–3 steps ahead (worse: registers),
+  8-way K split, 16-row tiles, double-buffered left operand, loading only T activation rows, a 2 KB
+  instead of 8–16 KB reduction buffer. The cooperative-tensor layout is implementation defined:
+  `Engine::Impl::tc_layout_ok` checks it at load. With the MTP numbers above this projects only
+  ~1.15× for a chain of drafts; the 16-column floor makes a 16-node draft tree as cheap as a chain.
+- Fixed with it: `attn` / `attn2` computed the split end as `min(hi_end, s0 + split_len)` in 32 bits
+  with `split_len = ~0u` for unsplit chunks, which wrapped once the sliding window started
+  (`lo_start > 0`): 2..8-token chunks past 1,024 tokens of context had sliding layers attend to
+  nothing (e.g. a short follow-up deep in a chat).
 - SLC prefetch of the next matrix's weights during the current matvec hurts (the streaming matvec
   evicts the prefetched lines; L2 ≈ 8 MB / 1.96 TB/s, SLC ≈ 48 MB / 0.96 TB/s, DRAM 577 GB/s).
   A realistic serial matvec chain reaches 530 GB/s (92% of DRAM).
@@ -457,7 +478,10 @@ Speculative decoding (measured 2026-12-04, not implemented):
   never overwrites keys it still needs. Full-layer cache is linear up to `--ctx`.
 - `qmm_mpp` tiles 128 tokens × 64 rows: matrix row counts must be multiples of 128 (checked at load)
   and the prefill chunk a multiple of 128 (T is padded; buffers are sized for the chunk).
-  `T <= 8` uses `qmv` with grid.y = T.
+  `2 <= T <= 16` uses `qmv_tc` (else `T <= 8` `qmv` with grid.y = T): it reads the bf16 activation
+  copies in `tc_perm` order (shared.h), written by producers with `NormParams::bf16_out == 2`, and
+  reads 16 rows of them (rows >= T must be finite — they only feed discarded columns). The `logits`
+  buffer holds 16 rows; `forward_rows` returns all of them.
 - Prompt cache bookkeeping: `Impl::hist` mirrors the KV cache (size == pos); every path that
   advances `pos` goes through `after_forward`. Sliding K/V is valid for `[swa_lo, pos)` only (the
   ring keeps `window + chunk` positions), so rewinding to k needs `swa_lo <= k - window + 1`, else

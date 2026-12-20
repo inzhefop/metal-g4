@@ -108,12 +108,12 @@ std::vector<std::string> cmd_options(const std::string& cmd) {
     return cat({kEngine, kCache, kSampler,
                 {"--host", "--port", "--think", "--idle-save", "--unload-after", "--dashboard"}});
   if (cmd == "run") return cat({kEngine, kCache, kSampler, {"-i", "-p", "-f", "-n", "--image", "--raw", "--think"}});
-  if (cmd == "bench") return cat({kEngine, kCache, {"--prompt", "--gen"}});
+  if (cmd == "bench") return cat({kEngine, kCache, {"--prompt", "--gen", "--verify"}});
   if (cmd == "mtp-eval")
     return cat({kEngine, kSampler, {"-p", "-f", "-n", "--system", "--drafter", "--k", "--draft-cost"}});
   if (cmd == "logits")
     return cat({kEngine, kCache,
-                {"--ids", "-o", "--decode", "--all", "--from", "--warm", "--reply", "--via-disk", "--image"}});
+                {"--ids", "-o", "--decode", "--all", "--verify", "--from", "--warm", "--reply", "--via-disk", "--image"}});
   if (cmd == "ppl") return cat({kEngine, {"-f", "--max-tokens", "--raw"}});
   if (cmd == "calib") return cat({kEngine, {"-f", "-o", "--window"}});
   if (cmd == "convert")
@@ -238,7 +238,8 @@ const CmdHelp kCmds[] = {
     {"quant-eval", "Quantization", "compare 4-bit formats on sampled matrices",
      "metal-g4 quant-eval ORG/REPO --imatrix STATS.g4im [--layers 0,15,30,45,59] [--rows 512]"},
     {"bench", "Development", "prefill and decode speed",
-     "metal-g4 bench -m MODEL [--prompt 512] [--gen 128] [engine options]"},
+     "metal-g4 bench -m MODEL [--prompt 512] [--gen 128] [--verify 16] [engine options]\n\n"
+     "--verify N: GPU time of 1..N-token forwards at depth --prompt (speculative verification cost)."},
     {"mtp-eval", "Development", "measure MTP drafter acceptance (prototype)",
      "metal-g4 mtp-eval -m MODEL (-p TEXT | -f PROMPTS) [--drafter NeuR0mancR/Scotoma-2-31B-MTP] [--k 4]\n"
      "          [-n 256] [--system TEXT] [--draft-cost 0.03] [sampler options]\n\n"
@@ -246,7 +247,7 @@ const CmdHelp kCmds[] = {
      "prints per-depth acceptance and the projected speculative-decoding speedup.\n"
      "-f: one user message per line (\\n = newline)."},
     {"logits", "Development", "dump logits for validation",
-     "metal-g4 logits -m MODEL --ids \"2 105 ...\" -o OUT [--decode | --all] [--from K]\n"
+     "metal-g4 logits -m MODEL --ids \"2 105 ...\" -o OUT [--decode | --all | --verify N] [--from K]\n"
      "          [--warm IDS [--reply IDS] [--via-disk]]   (prompt-cache checks)\n"
      "          [--vision --image A.png[,B.png]]   each <|image|> id (258880) in --ids becomes\n"
      "                                             BOI + the next image's soft tokens + EOI"},
@@ -738,6 +739,21 @@ int cmd_bench(const Args& a) {
     gpu += eng.last_gpu_time();
   }
   double tg = now_s() - t0;
+  if (a.flag("--verify")) {  // cost of a T-token forward (speculative verification) vs one token, GPU time
+    const int maxT = std::min(16, a.geti("--verify", 16));
+    std::vector<double> best(maxT + 1, 1e9);
+    std::vector<int> t(16, 1000);
+    const int base = eng.pos();
+    for (int round = 0; round < 5; ++round)
+      for (int T = 1; T <= maxT; ++T) {
+        eng.forward(t.data(), T, true);
+        best[T] = std::min(best[T], eng.last_gpu_time());
+        eng.rewind(base);
+      }
+    printf("verify at depth %d (GPU ms, ratio to 1 token):\n", base);
+    for (int T = 1; T <= maxT; ++T) printf("  T=%-2d %6.2f ms  %.2fx\n", T, best[T] * 1e3, best[T] / best[1]);
+    return 0;
+  }
   printf("prefill %d tok: %.2fs  %.1f tok/s\n", np, tp, np / tp);
   printf("decode  %d tok: %.2fs  %.2f tok/s  (%.2f ms/tok wall, %.2f ms/tok GPU)\n", ng, tg, ng / tg,
          1000 * tg / ng, 1000 * gpu / ng);
@@ -1003,7 +1019,13 @@ int cmd_logits(const Args& a) {
     eng.forward(ids.data(), from, false);
     ids.erase(ids.begin(), ids.begin() + from);
   }
-  if (a.flag("--decode")) {
+  if (a.flag("--verify")) {  // chunks of N tokens with logits for every row (speculative verification)
+    const int nv = a.geti("--verify", 4);
+    for (size_t i = 0; i < ids.size(); i += nv) {
+      const int T = (int)std::min<size_t>(nv, ids.size() - i);
+      fwrite(eng.forward_rows(ids.data() + i, T), 4, (size_t)V * T, f);
+    }
+  } else if (a.flag("--decode")) {
     for (int id : ids) fwrite(eng.forward(&id, 1), 4, V, f);
   } else if (a.flag("--all")) {
     fwrite(eng.forward_all(ids.data(), (int)ids.size()), 4, (size_t)V * ids.size(), f);

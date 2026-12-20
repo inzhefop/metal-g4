@@ -16,6 +16,18 @@ typedef int32_t g4_i32;
 #define G4_KV_F16 0
 #define G4_KV_Q8 1
 
+// Index of activation k in the permuted copy the kernel reads (within each 128-wide K step).
+// With 16-bit right operands the matrix unit's automatic left-input layout (M 32, K 128) gives
+// each thread four rows {r, r+8, r+16, r+24} and the column quad q: columns 16g + 4q + j
+// (g = 0..7, j = 0..3); element 64h + 8g + 4s + j is column 16g + 4q + j of row r + 8s + 16h.
+// Storing activation 32q + 4g + j at column 16g + 4q + j makes a thread's 32 columns exactly
+// block q of each of its rows, so it loads one 16-byte block per row (the 4 quads of a row are
+// 64 contiguous bytes) and unpacks it in registers. Checked by metal-g4-tests qmv_tc and at load.
+inline g4_u32 tc_perm(g4_u32 k) {
+  const g4_u32 o = k & 31u, q = (k >> 5) & 3u;
+  return (k & ~127u) | (16u * (o >> 2) + 4u * q + (o & 3u));
+}
+
 // Quantized matrix operand: y[t][n] = sum_k W[n][k] * x[t][k]
 struct QmvParams {
   g4_u32 N;          // rows (outputs)
@@ -32,7 +44,8 @@ struct NormParams {
   float eps;
   float scale;       // multiply after the residual add (layer_scalar) / embed scale
   g4_u32 in_stride;  // floats between rows of the second input (branch output)
-  g4_u32 bf16_out;   // 1: also write a bf16 copy of the output (prefill GEMM input)
+  g4_u32 bf16_out;   // 1: also write a bf16 copy of the output (prefill GEMM input); 2: in tc_perm order
+                     // (tensor-op matvec input; to_bf16 reads it as the order flag)
 };
 
 // Per-layer attention parameters.
