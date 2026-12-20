@@ -34,6 +34,14 @@ Gpu::Gpu() {
 }
 
 Gpu::~Gpu() {
+  if (keeper_.joinable()) {
+    {
+      std::lock_guard<std::mutex> l(keeper_mu_);
+      keeper_stop_ = true;
+    }
+    keeper_cv_.notify_all();
+    keeper_.join();
+  }
   if (residency_) {
     [queue removeResidencySet:residency_];
     [residency_ endResidency];
@@ -83,6 +91,15 @@ void Gpu::make_resident() {
   [residency_ commit];
   [residency_ requestResidency];
   [queue addResidencySet:residency_];
+  if (getenv("G4_NO_KEEP_RESIDENT")) return;
+  keeper_ = std::thread([this] {
+    std::unique_lock<std::mutex> l(keeper_mu_);
+    while (!keeper_cv_.wait_for(l, std::chrono::seconds(1), [this] { return keeper_stop_; })) {
+      @autoreleasepool {
+        [residency_ requestResidency];
+      }
+    }
+  });
 }
 
 void Gpu::print_ledger() const {

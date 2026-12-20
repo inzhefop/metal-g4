@@ -57,7 +57,7 @@ last message, hit continue, or write the next turn. metal-g4 is built around exa
 
 | In your session | What metal-g4 does |
 |---|---|
-| **Swipe / regenerate** | Reuses the whole prompt from cache: first token in **~0.04 s**, no matter how long the reply was |
+| **Swipe / regenerate** | Reuses the whole prompt from cache: first token in **~0.05 s**, no matter how long the reply was or how long you paused |
 | **Next message** | Processes only your message plus the previous reply: **~0.2–1 s** |
 | **Continue** a cut-off reply | Picks up the open turn and processes only the few new tokens |
 | **Story outgrows the context** | **Context shifting**: when your frontend drops old messages, the cache drops the same block and moves the rest down, instead of reprocessing ~30K tokens (~70 s) |

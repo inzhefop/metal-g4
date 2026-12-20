@@ -91,7 +91,14 @@ attention: ~20% faster at 32K but less accurate at sensitive tokens; default f32
 sliding-layer attn2 split, multiple of 32, default 32), `G4_ATTN1=1` (old attn kernel for sliding
 layers too), `G4_NO_FUSE=1` (separate QKV-projection and prep dispatches), `G4_KSPLIT_N=N` (use K-split
 matvec for outputs ≤ N rows, default 8192, 0 disables), `G4_QMV1=0` (decode gate_up / down on
-`qmv` / `qmv_ks` instead of `qmv1_*`), `G4_METALLIB=path`.
+`qmv` / `qmv_ks` instead of `qmv1_*`), `G4_METALLIB=path`, `G4_NO_KEEP_RESIDENT=1` (no residency keeper, see below).
+
+**GPU residency after idle** (measured 2026-12-20): ~2 s after the last command buffer macOS evicts the
+residency set; the next commit then waits ~10 ms per GB before the GPU starts (19 GB: 200–300 ms;
+a swipe after reading the reply took 0.4 s instead of 0.04). `requestResidency` on demand blocks
+just as long. `Gpu::make_resident` therefore starts a thread that re-requests residency every
+second (~0 ms per call while resident, no GPU work): swipe after 3–60 s idle 0.40 → 0.05 s, decode
+speed unchanged. Intervals ≤ 2 s keep it resident, 3 s does not; an empty command buffer does not help.
 
 ## Validation (do this after any kernel / forward-pass change)
 

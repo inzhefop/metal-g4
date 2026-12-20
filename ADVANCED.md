@@ -237,7 +237,7 @@ reserved at startup).
 
 | Situation | Processed | Typical time |
 |---|---|---|
-| Regenerate (any reply length) | 1 token | ~0.04 s |
+| Regenerate (any reply length) | 1 token | ~0.05 s |
 | New message | your message + the previous reply (Gemma's template formats past replies differently from a fresh one) | ~0.2–1 s |
 | Continue | the few new tokens | ~0.2 s |
 | Chat outgrew the context, oldest messages dropped | the new message (context shift, below) | ~0.6 s |
@@ -440,7 +440,7 @@ calibration + 3% bit allocation). Speed depends on the file size and format, not
 
 | | |
 |---|---|
-| Regenerate | ~0.04 s to first token |
+| Regenerate | ~0.05 s to first token, also after a pause (the model stays GPU-resident while loaded) |
 | SSD save / load (24K-token chat) | 0.35 s / 0.20 s |
 
 Where the time goes in decode: reading the weights sets the floor (18.15 GB at ~566 GB/s ≈
