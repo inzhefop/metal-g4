@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <cstring>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -38,6 +40,7 @@ namespace {
 struct Args {
   std::vector<std::string> pos;
   std::map<std::string, std::string> kv;
+  std::set<std::string> soft;  // given only between --defaults-all / --defaults-end (start.sh's [all])
   bool flag(const std::string& k) const { return kv.count(k) != 0; }
   std::string get(const std::string& k, const std::string& d = "") const {
     auto it = kv.find(k);
@@ -48,10 +51,19 @@ struct Args {
 };
 
 Args parse(int argc, char** argv, int start) {
-  static const char* boolean[] = {"--chat", "--no-qat", "--legacy-quant", "--yes", "--verbose", "--help", "-h", "--dashboard", "-i", "--quiet", "--raw", "--think", "--decode", "--all", "--no-checkpoint", "--via-disk", "--cache", "--no-vision"};
+  static const char* boolean[] = {"--no-qat", "--legacy-quant", "--yes", "--verbose", "--help", "-h", "--dashboard", "-i", "--quiet", "--raw", "--think", "--decode", "--all", "--no-checkpoint", "--via-disk", "--cache", "--no-vision"};
   Args a;
+  bool soft = false;
   for (int i = start; i < argc; ++i) {
     std::string s = argv[i];
+    if (s == "--defaults-all" || s == "--defaults-end") {
+      soft = s == "--defaults-all";
+      continue;
+    }
+    if (s.size() > 1 && s[0] == '-') {
+      if (soft) a.soft.insert(s);
+      else a.soft.erase(s);
+    }
     if (s == "--vision") {  // optional value: a .g4v path or name; bare = find the model's own
       const bool val = i + 1 < argc && argv[i + 1][0] != '-' &&
                        (std::string(argv[i + 1]).ends_with(".g4v") || std::filesystem::exists(argv[i + 1]) ||
@@ -60,7 +72,7 @@ Args parse(int argc, char** argv, int start) {
     } else if (s.size() > 1 && s[0] == '-') {
       bool is_bool = false;
       for (auto* b : boolean) is_bool |= s == b;
-      if (is_bool || i + 1 >= argc) a.kv[s] = "1";
+      if (is_bool || i + 1 >= argc || strcmp(argv[i + 1], "--defaults-end") == 0) a.kv[s] = "1";
       else a.kv[s] = argv[++i];
     } else {
       a.pos.push_back(s);
@@ -73,6 +85,83 @@ int parse_bits(const std::string& q) {
   G4_CHECK(q.size() == 2 && (q[0] == 'q' || q[0] == 'Q'), "quant level must look like q4/q5/q6/q8, got %s",
            q.c_str());
   return q[1] - '0';
+}
+
+// ---- accepted options per command ----
+// Anything else is an error, except flags from start.sh's [all] section (Args::soft), which a command
+// that doesn't use them drops silently. Keep in sync with the a.flag / a.get calls and the help text.
+const std::vector<std::string> kSampler = {"--temp", "--top-k", "--top-p", "--min-p", "--rep-pen", "--seed", "--dry",
+                                           "--dry-base", "--dry-allowed", "--dry-last-n", "--xtc", "--xtc-threshold"};
+const std::vector<std::string> kEngine = {"-m", "--ctx", "--kv", "--chunk", "--no-checkpoint", "--vision",
+                                          "--image-tokens", "--verbose", "--quiet"};
+const std::vector<std::string> kCache = {"--cache-size", "--cache-dir", "--cache-min"};
+
+std::vector<std::string> cmd_options(const std::string& cmd) {
+  auto cat = [](std::initializer_list<std::vector<std::string>> parts) {
+    std::vector<std::string> v;
+    for (auto& p : parts) v.insert(v.end(), p.begin(), p.end());
+    return v;
+  };
+  if (cmd == "serve")
+    return cat({kEngine, kCache, kSampler,
+                {"--host", "--port", "--think", "--idle-save", "--unload-after", "--dashboard"}});
+  if (cmd == "run") return cat({kEngine, kCache, kSampler, {"-i", "-p", "-f", "-n", "--image", "--raw", "--think"}});
+  if (cmd == "bench") return cat({kEngine, kCache, {"--prompt", "--gen"}});
+  if (cmd == "logits")
+    return cat({kEngine, kCache,
+                {"--ids", "-o", "--decode", "--all", "--from", "--warm", "--reply", "--via-disk", "--image"}});
+  if (cmd == "ppl") return cat({kEngine, {"-f", "--max-tokens", "--raw"}});
+  if (cmd == "calib") return cat({kEngine, {"-f", "-o", "--window"}});
+  if (cmd == "convert")
+    return {"-o", "--quant", "--group", "--embed-quant", "--override", "--no-qat", "--imatrix", "--legacy-quant",
+            "--no-vision"};
+  if (cmd == "convert-vision") return {"-o"};
+  if (cmd == "quant-alloc") return {"--imatrix", "--budget", "--rows"};
+  if (cmd == "quant-eval") return {"--imatrix", "--layers", "--rows"};
+  if (cmd == "rm") return {"--cache", "--cache-dir", "--yes"};
+  if (cmd == "tokenize") return {"-m", "--tokenizer"};
+  if (cmd == "preprocess") return {"--image-tokens", "-o"};
+  if (cmd == "vision-features") return cat({kEngine, {"--image", "--runs", "-o"}});
+  if (cmd == "chat-template") return {"--messages", "--think"};
+  if (cmd == "info" || cmd == "models") return {};
+  return {"*"};  // unknown command: reported by the dispatcher
+}
+
+int edit_distance(const std::string& a, const std::string& b) {
+  std::vector<int> d(b.size() + 1);
+  for (size_t j = 0; j <= b.size(); ++j) d[j] = (int)j;
+  for (size_t i = 1; i <= a.size(); ++i) {
+    int prev = d[0];
+    d[0] = (int)i;
+    for (size_t j = 1; j <= b.size(); ++j) {
+      const int cur = d[j];
+      d[j] = std::min({d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1])});
+      prev = cur;
+    }
+  }
+  return d[b.size()];
+}
+
+void check_options(const std::string& cmd, Args& a) {
+  const std::vector<std::string> ok = cmd_options(cmd);
+  if (ok.size() == 1 && ok[0] == "*") return;
+  for (auto it = a.kv.begin(); it != a.kv.end();) {
+    const std::string& k = it->first;
+    if (k == "--help" || k == "-h" || std::find(ok.begin(), ok.end(), k) != ok.end()) {
+      ++it;
+      continue;
+    }
+    if (a.soft.count(k)) {  // from defaults.conf [all]: not for this command
+      it = a.kv.erase(it);
+      continue;
+    }
+    std::string best;
+    int bd = 3;
+    for (auto& o : ok)
+      if (int d = edit_distance(k, o); d < bd) bd = d, best = o;
+    throw std::runtime_error(strf("unknown option '%s' for 'metal-g4 %s'%s. See metal-g4 help %s.", k.c_str(), cmd.c_str(),
+                                  best.empty() ? "" : strf(" (did you mean %s?)", best.c_str()).c_str(), cmd.c_str()));
+  }
 }
 
 // ---- help ----
@@ -212,20 +301,6 @@ int help_command(const std::string& name) {
   return 1;
 }
 
-int edit_distance(const std::string& a, const std::string& b) {
-  std::vector<int> d(b.size() + 1);
-  for (size_t j = 0; j <= b.size(); ++j) d[j] = (int)j;
-  for (size_t i = 1; i <= a.size(); ++i) {
-    int prev = d[0];
-    d[0] = (int)i;
-    for (size_t j = 1; j <= b.size(); ++j) {
-      const int cur = d[j];
-      d[j] = std::min({d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1])});
-      prev = cur;
-    }
-  }
-  return d[b.size()];
-}
 
 int unknown_command(const std::string& cmd) {
   std::string best;
@@ -1170,6 +1245,7 @@ int main(int argc, char** argv) {
   try {
     Args a = parse(argc, argv, 2);
     if (a.flag("--help") || a.flag("-h")) return help_command(cmd);
+    check_options(cmd, a);
     if (cmd == "convert") {
       G4_CHECK(!a.pos.empty(), "usage: metal-g4 convert <hf-repo|dir> [-o model.g4m] [--quant q4]");
       ConvertOptions o;

@@ -27,6 +27,10 @@ applies only to that command. metal-g4 uses the last occurrence of a flag, so an
 line overrides the file. `help` and `version` ignore it, and `start.sh` prints the defaults it
 applied as one dimmed line.
 
+metal-g4 rejects options a command doesn't take (`unknown option '--min_p' for 'metal-g4 run' (did you
+mean --min-p?)`). Flags from `[all]` are the exception: a command that doesn't use one of them,
+such as `--ctx` for `convert`, skips it. Flags in a command's own section are checked like typed ones.
+
 ```ini
 [serve]
 -m gemma-4-31B-it-q4k

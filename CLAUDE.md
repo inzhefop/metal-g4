@@ -73,6 +73,10 @@ cmake -S . -B build && cmake --build build -j 12        # builds metal-g4, metal
 ./build/metal-g4 tokenize (-m <model.g4m> | --tokenizer tokenizer.json) "text"
 ```
 
+Unknown options are an error: `cmd_options()` in main.cpp lists what each command accepts — add a
+new flag there too (and to its help text). `start.sh` passes `[all]` defaults between `--defaults-all` /
+`--defaults-end`; a command drops those it doesn't take (`Args::soft`).
+
 `convert` takes any HF repo id (`org/name[@rev]`, `$HF_TOKEN` for gated) or local dir. Downloads
 resume into `cache/hf/<org>/<repo>`; a `.g4-manifest` there makes later runs offline. `-m` and
 `info` accept a path or a bare name from `models/` (e.g. `-m gemma-4-31B-it-q4k`). Finetunes work if the architecture matches — `ModelConfig::from_hf` rejects

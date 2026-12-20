@@ -95,7 +95,8 @@ fi
 if [[ $# -gt 0 && -f defaults.conf && "$1" != help && "$1" != version && "$1" != -h && "$1" != --help && "$1" != --version ]]; then
   cmd="$1"
   shift
-  defaults=()
+  defaults=()   # [all]: marked, so a command that doesn't use one of them ignores it
+  cmd_defaults=()  # [<command>]: checked like flags typed on the command line
   section=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%%#*}"                                   # strip comments
@@ -104,14 +105,19 @@ if [[ $# -gt 0 && -f defaults.conf && "$1" != help && "$1" != version && "$1" !=
     [[ -z "$line" ]] && continue
     if [[ "$line" =~ ^\[(.+)\]$ ]]; then
       section="${BASH_REMATCH[1]}"
-    elif [[ "$section" == all || "$section" == "$cmd" ]]; then
+    elif [[ "$section" == all ]]; then
       read -ra parts <<<"$line"
       defaults+=("${parts[@]}")
+    elif [[ "$section" == "$cmd" ]]; then
+      read -ra parts <<<"$line"
+      cmd_defaults+=("${parts[@]}")
     fi
   done <defaults.conf
-  if (( ${#defaults[@]} )); then
-    [[ -t 2 ]] && printf '%sdefaults.conf: %s%s\n' "$DIM" "${defaults[*]}" "$OFF" >&2
-    set -- "$cmd" "${defaults[@]}" "$@"
+  if (( ${#defaults[@]} + ${#cmd_defaults[@]} )); then
+    [[ -t 2 ]] && printf '%sdefaults.conf: %s%s\n' "$DIM" "${defaults[*]} ${cmd_defaults[*]}" "$OFF" >&2
+    all=()
+    (( ${#defaults[@]} )) && all=(--defaults-all "${defaults[@]}" --defaults-end)
+    set -- "$cmd" ${all[@]+"${all[@]}"} ${cmd_defaults[@]+"${cmd_defaults[@]}"} "$@"
   else
     set -- "$cmd" "$@"
   fi
